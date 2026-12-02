@@ -3,8 +3,10 @@ name: Build SwitchSaber NRO
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   build:
@@ -17,10 +19,42 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build SwitchSaber.nro
-        run: make -j$(nproc)
+        run: |
+          make -j$(nproc)
+          sha256sum SwitchSaber.nro > SwitchSaber.nro.sha256
+          cat SwitchSaber.nro.sha256
 
       - name: Upload NRO artifact
         uses: actions/upload-artifact@v4
         with:
           name: SwitchSaber-nro
-          path: SwitchSaber.nro
+          path: |
+            SwitchSaber.nro
+            SwitchSaber.nro.sha256
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download built NRO
+        uses: actions/download-artifact@v4
+        with:
+          name: SwitchSaber-nro
+
+      - name: Upload NRO to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" SwitchSaber.nro SwitchSaber.nro.sha256 --clobber
+          else
+            gh release create "$TAG" SwitchSaber.nro SwitchSaber.nro.sha256 \
+              --title "SwitchSaber $TAG" \
+              --generate-notes \
+              --latest
+          fi
