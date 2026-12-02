@@ -48,12 +48,14 @@ jobs:
       - name: Upload NRO to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" SwitchSaber.nro SwitchSaber.nro.sha256 --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" SwitchSaber.nro SwitchSaber.nro.sha256 -R "$REPO" --clobber
           else
             gh release create "$TAG" SwitchSaber.nro SwitchSaber.nro.sha256 \
+              -R "$REPO" \
               --title "SwitchSaber $TAG" \
               --generate-notes \
               --latest
