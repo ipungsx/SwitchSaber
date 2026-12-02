@@ -135,7 +135,7 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
             long httpCode = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
 
-            if (res == CURLE_OK && httpCode == 200) {
+            if (res == CURLE_OK && httpCode >= 200 && httpCode < 300) {
                 ok = true;
             }
 
@@ -199,7 +199,7 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
             if (m_results.empty()) {
                 m_status = "No tracks found on enchor.us. Press Y to search again.";
             } else {
-                m_status = "Found " + std::to_string(m_results.size()) + " tracks on enchor.us — Press A to Download / Play";
+                m_status = "Found " + std::to_string(m_results.size()) + " tracks on enchor.us - Press A to Download / Play";
             }
         }
         m_busy.store(false);
@@ -245,7 +245,7 @@ void EnchorClient::downloadAsync(const EnchorSongInfo& song) {
                 CURLcode res = curl_easy_perform(curl);
                 long httpCode = 0;
                 curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-                ok = (res == CURLE_OK && httpCode == 200);
+                ok = (res == CURLE_OK && httpCode >= 200 && httpCode < 300);
                 curl_easy_cleanup(curl);
             }
             std::fclose(f);
