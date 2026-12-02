@@ -9,15 +9,21 @@ namespace ss {
 
 struct SaberPose {
     glm::vec3 hiltPos{0.0f};
-    glm::vec3 tipPos{0.0f, 0.0f, -1.0f};
+    glm::vec3 tipPos{0.0f, 0.0f, -1.0f};      // Rigid target tip for precise hit collision
     glm::vec3 prevTipPos{0.0f, 0.0f, -1.0f};
     glm::vec3 tipVelocity{0.0f};
     glm::vec3 bladeDir{0.0f, 0.0f, -1.0f};
     float     swingSpeed = 0.0f;
 
-    // Recent blade segments for glowing 3D motion trail ribbon
+    // Flexible elastic tip spring state (renders a subtle curved whip on fast swings)
+    glm::vec3 flexTipPos{0.0f, 0.0f, -1.0f};
+    glm::vec3 flexTipVel{0.0f};
+    glm::vec3 midControlPos{0.0f, 0.0f, -0.5f};
+
+    // High-resolution trail samples for bold glowing swing afterimages
     struct TrailSample {
         glm::vec3 hilt;
+        glm::vec3 mid;
         glm::vec3 tip;
     };
     std::deque<TrailSample> trail;
@@ -31,44 +37,38 @@ public:
     void init();
     void shutdown();
 
-    // Poll Switch pad & six-axis sensors once per frame
     void update(float dt, const GameplaySettings& settings);
 
     ControlMode getControlMode() const { return m_mode; }
     bool isMotionCalibrated() const { return m_calibrated; }
 
-    // Calibration workflow for detached Joy-Cons
     void beginCalibration();
-    bool updateCalibration(float dt); // Returns true when calibration finishes
+    bool updateCalibration(float dt);
     float getCalibrationProgress() const { return m_calProgress; }
     void recenterNow();
 
-    // Button queries
     u64 buttonsDown() const { return m_kDown; }
     u64 buttonsHeld() const { return m_kHeld; }
     bool pressed(u64 btn) const { return (m_kDown & btn) != 0; }
     bool held(u64 btn) const { return (m_kHeld & btn) != 0; }
 
-    // Saber state for 3D rendering & hit detection
     const SaberPose& getLeftSaber() const { return m_leftSaber; }
     const SaberPose& getRightSaber() const { return m_rightSaber; }
 
-    // Trigger short Joy-Con HD rumble pulse on block slice
     void pulseRumble(SaberSide side, float strength, bool enabled);
-
-    // Open Switch native on-screen keyboard for Enchor.us search
     bool showKeyboard(const std::string& header, const std::string& initial, std::string& outText);
 
 private:
     void updateDualAnalog(float dt, const GameplaySettings& settings);
     void updateJoyConMotion(float dt, const GameplaySettings& settings);
+    void updateSaberElasticity(SaberPose& saber, float dt);
     void updateRumble(float dt);
     void pushTrail(SaberPose& saber);
 
-    PadState               m_pad{};
-    HidSixAxisSensorHandle m_sixAxisHandles[4]{};
+    PadState                 m_pad{};
+    HidSixAxisSensorHandle   m_sixAxisHandles[4]{};
     HidVibrationDeviceHandle m_vibHandles[2]{};
-    bool                   m_initialized = false;
+    bool                     m_initialized = false;
 
     u64 m_kDown = 0;
     u64 m_kHeld = 0;
@@ -88,7 +88,6 @@ private:
     glm::vec3 m_accumGyroL{0.0f};
     glm::vec3 m_accumGyroR{0.0f};
 
-    // Smooth analog stick state
     glm::vec2 m_smoothStickL{0.0f};
     glm::vec2 m_smoothStickR{0.0f};
 

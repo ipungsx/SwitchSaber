@@ -15,22 +15,21 @@ struct Beatmap {
     std::vector<BeatNote> notes;
 };
 
-// Built-in starter songs (synthesized cyberpunk audio + hand-crafted rhythm maps)
 std::vector<SongEntry> getBuiltinSongs();
 
-// Generate a rich multi-angle Beatmap for a built-in track
 Beatmap generateBuiltinBeatmap(int builtinIdx, Difficulty diff);
 
-// Parse Clone Hero notes.chart text and convert to SwitchSaber 3D directional Beatmap
 bool parseChartToBeatmap(const std::string& chartText, Difficulty diff, Beatmap& outMap);
 
-// Parse Standard MIDI notes.mid binary and convert to SwitchSaber 3D directional Beatmap
 bool parseMidiToBeatmap(const std::vector<uint8_t>& midiBytes, Difficulty diff, Beatmap& outMap);
 
-// Load a song from a downloaded Enchor.us .sng archive
-bool loadBeatmapFromSng(const std::string& sngPath, Difficulty diff, Beatmap& outMap, std::vector<uint8_t>& outAudioData, std::string& outAudioExt);
+bool loadBeatmapFromSng(const std::string& sngPath, Difficulty diff, Beatmap& outMap,
+                        std::vector<uint8_t>& outAudioData, std::string& outAudioExt);
 
-// Scan SD card folder for downloaded .sng songs
 std::vector<SongEntry> scanDownloadedSongs(const std::string& songsDir);
+
+// Detect available difficulties inside a .chart or .mid file
+uint8_t detectChartDifficultyMask(const std::string& chartText);
+uint8_t detectMidiDifficultyMask(const std::vector<uint8_t>& midiBytes);
 
 } // namespace ss

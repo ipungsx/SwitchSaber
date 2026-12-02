@@ -11,20 +11,22 @@ namespace ss {
 
 class EnchorClient {
 public:
+    static constexpr int kPerPage = 15;
+
     EnchorClient();
     ~EnchorClient();
 
     void setSongsDirectory(const std::string& dir);
     const std::string& getSongsDirectory() const { return m_songsDir; }
 
-    // Trigger asynchronous search on https://api.enchor.us/search
     void searchAsync(const std::string& query, int page = 1);
-
-    // Trigger asynchronous download of https://files.enchor.us/<md5>.sng
     void downloadAsync(const EnchorSongInfo& song);
 
     bool isBusy() const { return m_busy.load(); }
     float getDownloadProgress() const { return m_progress.load(); }
+    int getTotalResults() const { return m_totalResults.load(); }
+    int getCurrentPage() const { return m_currentPage.load(); }
+    int getTotalPages() const { return m_totalPages.load(); }
     std::string getStatusMessage() const;
 
     std::vector<EnchorSongInfo> getResults() const;
@@ -38,6 +40,9 @@ private:
     std::atomic<bool>           m_busy{false};
     std::atomic<float>          m_progress{0.0f};
     std::atomic<bool>           m_downloadFinished{false};
+    std::atomic<int>            m_totalResults{0};
+    std::atomic<int>            m_currentPage{1};
+    std::atomic<int>            m_totalPages{1};
     mutable std::mutex          m_mutex;
     std::string                 m_status = "Press Y to search Enchor.us or A to download";
     std::string                 m_lastSavedPath;

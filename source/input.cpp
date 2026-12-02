@@ -8,8 +8,8 @@ namespace ss {
 
 namespace {
 
-constexpr float kBladeLength = 1.35f;
-constexpr size_t kMaxTrail   = 10;
+constexpr float  kBladeLength = 1.38f;
+constexpr size_t kMaxTrail    = 18;
 
 glm::mat3 toGlmMat3(const HidDirectionState& d) {
     glm::mat3 m(1.0f);
@@ -46,7 +46,6 @@ void InputManager::init() {
     padConfigureInput(1, HidNpadStyleSet_NpadStandard);
     padInitializeDefault(&m_pad);
 
-    // Initialize Six-Axis sensors for Handheld, FullKey, and Dual Joy-Con (Left & Right)
     hidGetSixAxisSensorHandles(&m_sixAxisHandles[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld);
     hidGetSixAxisSensorHandles(&m_sixAxisHandles[1], 1, HidNpadIdType_No1,      HidNpadStyleTag_NpadFullKey);
     hidGetSixAxisSensorHandles(&m_sixAxisHandles[2], 2, HidNpadIdType_No1,      HidNpadStyleTag_NpadJoyDual);
@@ -57,11 +56,17 @@ void InputManager::init() {
 
     hidInitializeVibrationDevices(m_vibHandles, 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
 
-    // Default neutral saber poses
-    m_leftSaber.hiltPos  = glm::vec3(-0.75f, 0.95f, 0.45f);
-    m_rightSaber.hiltPos = glm::vec3( 0.75f, 0.95f, 0.45f);
-    m_leftSaber.tipPos   = m_leftSaber.hiltPos + glm::vec3(0.0f, 0.25f, -kBladeLength);
-    m_rightSaber.tipPos  = m_rightSaber.hiltPos + glm::vec3(0.0f, 0.25f, -kBladeLength);
+    auto initPose = [](SaberPose& s, float sideSign) {
+        s.hiltPos       = glm::vec3(sideSign * 0.75f, 0.95f, 0.45f);
+        s.bladeDir      = glm::normalize(glm::vec3(0.0f, 0.18f, -1.0f));
+        s.tipPos        = s.hiltPos + s.bladeDir * kBladeLength;
+        s.prevTipPos    = s.tipPos;
+        s.flexTipPos    = s.tipPos;
+        s.flexTipVel    = glm::vec3(0.0f);
+        s.midControlPos = s.hiltPos + s.bladeDir * (kBladeLength * 0.52f);
+    };
+    initPose(m_leftSaber,  -1.0f);
+    initPose(m_rightSaber,  1.0f);
 
     m_initialized = true;
 }
@@ -99,7 +104,7 @@ bool InputManager::updateCalibration(float dt) {
     m_accumGyroR += glm::vec3(stateR.angular_velocity.x, stateR.angular_velocity.y, stateR.angular_velocity.z);
     m_calSamples++;
 
-    constexpr int kTargetSamples = 45; // ~0.75 seconds at 60 FPS
+    constexpr int kTargetSamples = 45;
     m_calProgress = std::min(1.0f, static_cast<float>(m_calSamples) / static_cast<float>(kTargetSamples));
 
     if (m_calSamples >= kTargetSamples) {
@@ -107,17 +112,8 @@ bool InputManager::updateCalibration(float dt) {
         glm::mat3 avgL = m_accumLeft * inv;
         glm::mat3 avgR = m_accumRight * inv;
 
-        // Guard against zero matrices if sensor wasn't active yet
-        if (glm::length(avgL[0]) > 0.1f && glm::length(avgL[1]) > 0.1f) {
-            m_calLeft = orthonormalize(avgL);
-        } else {
-            m_calLeft = glm::mat3(1.0f);
-        }
-        if (glm::length(avgR[0]) > 0.1f && glm::length(avgR[1]) > 0.1f) {
-            m_calRight = orthonormalize(avgR);
-        } else {
-            m_calRight = glm::mat3(1.0f);
-        }
+        m_calLeft  = (glm::length(avgL[0]) > 0.1f && glm::length(avgL[1]) > 0.1f) ? orthonormalize(avgL) : glm::mat3(1.0f);
+        m_calRight = (glm::length(avgR[0]) > 0.1f && glm::length(avgR[1]) > 0.1f) ? orthonormalize(avgR) : glm::mat3(1.0f);
 
         m_gyroBiasLeft  = m_accumGyroL * inv;
         m_gyroBiasRight = m_accumGyroR * inv;
@@ -146,7 +142,6 @@ void InputManager::update(float dt, const GameplaySettings& settings) {
     m_kDown = padGetButtonsDown(&m_pad);
     m_kHeld = padGetButtons(&m_pad);
 
-    // Auto-detect attached (Handheld / Pro) vs detached (Dual Joy-Con)
     u64 styleSet = padGetStyleSet(&m_pad);
     if (styleSet & HidNpadStyleTag_NpadJoyDual) {
         u64 attrib = padGetAttributes(&m_pad);
@@ -157,7 +152,6 @@ void InputManager::update(float dt, const GameplaySettings& settings) {
         m_mode = ControlMode::DualAnalog;
     }
 
-    // Quick recenter in detached mode with MINUS or L3+R3
     if (m_mode == ControlMode::JoyConMotion) {
         if (pressed(HidNpadButton_Minus) ||
             (held(HidNpadButton_StickL) && held(HidNpadButton_StickR))) {
@@ -171,8 +165,39 @@ void InputManager::update(float dt, const GameplaySettings& settings) {
     updateRumble(dt);
 }
 
+void InputManager::updateSaberElasticity(SaberPose& saber, float dt) {
+    // Spring-damper tip flexibility: hilt & lower blade stay crisp while the tip
+    // bends subtly during fast swings with natural elastic rebound.
+    constexpr float kStiffness = 260.0f;
+    constexpr float kDamping   = 22.0f;
+
+    glm::vec3 displacement = saber.tipPos - saber.flexTipPos;
+    glm::vec3 accel = displacement * kStiffness - saber.flexTipVel * kDamping;
+    saber.flexTipVel += accel * dt;
+    saber.flexTipPos += saber.flexTipVel * dt;
+
+    // Limit maximum bend so the blade stays sleek and physically believable (slight whip, never floppy)
+    glm::vec3 bend = saber.flexTipPos - saber.tipPos;
+    float bendLen = glm::length(bend);
+    constexpr float kMaxBend = 0.24f;
+    if (bendLen > kMaxBend) {
+        saber.flexTipPos = saber.tipPos + (bend / bendLen) * kMaxBend;
+    }
+
+    // Preserve blade length from hilt to flexible tip
+    glm::vec3 toFlex = saber.flexTipPos - saber.hiltPos;
+    float curLen = glm::length(toFlex);
+    if (curLen > 0.05f) {
+        saber.flexTipPos = saber.hiltPos + (toFlex / curLen) * kBladeLength;
+    }
+
+    // Quadratic Bezier control point stays aligned closer to rigid base -> curves mostly near the tip!
+    glm::vec3 rigidMid = saber.hiltPos + saber.bladeDir * (kBladeLength * 0.54f);
+    saber.midControlPos = glm::mix(rigidMid, 0.5f * (saber.hiltPos + saber.flexTipPos), 0.28f);
+}
+
 void InputManager::pushTrail(SaberPose& saber) {
-    saber.trail.push_front({saber.hiltPos, saber.tipPos});
+    saber.trail.push_front({saber.hiltPos, saber.midControlPos, saber.flexTipPos});
     while (saber.trail.size() > kMaxTrail) {
         saber.trail.pop_back();
     }
@@ -193,7 +218,6 @@ void InputManager::updateDualAnalog(float dt, const GameplaySettings& settings) 
     glm::vec2 rawL = normStick(stickL) * settings.analogSensitivity;
     glm::vec2 rawR = normStick(stickR) * settings.analogSensitivity;
 
-    // Responsive exponential smoothing for crisp flicks without jitter
     float alpha = 1.0f - std::exp(-28.0f * dt);
     m_smoothStickL = glm::mix(m_smoothStickL, rawL, alpha);
     m_smoothStickR = glm::mix(m_smoothStickR, rawR, alpha);
@@ -201,19 +225,17 @@ void InputManager::updateDualAnalog(float dt, const GameplaySettings& settings) 
     auto applyAnalogToSaber = [&](SaberPose& saber, const glm::vec2& stick, float sideSign) {
         saber.prevTipPos = saber.tipPos;
 
-        // Hilt shifts ergonomically across the player's side of the 4x3 playfield
         float baseX = sideSign * 0.72f;
         float baseY = 1.05f;
         saber.hiltPos = glm::vec3(
-            baseX + stick.x * 0.85f,
-            baseY + stick.y * 0.55f,
+            baseX + stick.x * 0.88f,
+            baseY + stick.y * 0.56f,
             0.55f
         );
 
-        // Blade tilts strongly in the stick direction to sweep the full 4x3 grid
         glm::vec3 aim = glm::normalize(glm::vec3(
-            stick.x * 1.15f,
-            stick.y * 1.15f + 0.12f,
+            stick.x * 1.18f,
+            stick.y * 1.18f + 0.12f,
             -1.0f
         ));
         saber.bladeDir = aim;
@@ -222,6 +244,8 @@ void InputManager::updateDualAnalog(float dt, const GameplaySettings& settings) 
         float safeDt = std::max(dt, 0.001f);
         saber.tipVelocity = (saber.tipPos - saber.prevTipPos) / safeDt;
         saber.swingSpeed  = glm::length(glm::vec2(saber.tipVelocity.x, saber.tipVelocity.y));
+
+        updateSaberElasticity(saber, safeDt);
         pushTrail(saber);
     };
 
@@ -235,7 +259,7 @@ void InputManager::updateJoyConMotion(float dt, const GameplaySettings& settings
     hidGetSixAxisSensorStates(m_sixAxisHandles[2], &stateL, 1);
     hidGetSixAxisSensorStates(m_sixAxisHandles[3], &stateR, 1);
 
-    float sens = settings.motionSensitivity;
+    float sens   = settings.motionSensitivity;
     float safeDt = std::max(dt, 0.001f);
 
     auto applySensorToSaber = [&](SaberPose& saber, const HidSixAxisSensorState& st,
@@ -244,12 +268,8 @@ void InputManager::updateJoyConMotion(float dt, const GameplaySettings& settings
 
         glm::mat3 cur = toGlmMat3(st.direction);
         glm::mat3 rel = glm::transpose(calMat) * cur;
-
-        // Forward vector of Joy-Con in calibrated space
-        // In Switch six-axis coordinates, Y points forward along the Joy-Con rail
         glm::vec3 fwd = rel * glm::vec3(0.0f, 1.0f, 0.0f);
 
-        // Map calibrated Joy-Con pointing vector into 3D stage space (+X right, +Y up, -Z forward)
         float aimX = std::clamp(fwd.x * 1.65f * sens, -1.5f, 1.5f);
         float aimY = std::clamp(fwd.z * 1.55f * sens, -1.25f, 1.35f);
 
@@ -263,8 +283,6 @@ void InputManager::updateJoyConMotion(float dt, const GameplaySettings& settings
         saber.tipPos   = saber.hiltPos + saber.bladeDir * kBladeLength;
 
         glm::vec3 posVel = (saber.tipPos - saber.prevTipPos) / safeDt;
-
-        // Blend angular velocity for responsive wrist flick detection
         glm::vec3 gyro(
             st.angular_velocity.x - gyroBias.x,
             st.angular_velocity.y - gyroBias.y,
@@ -274,6 +292,8 @@ void InputManager::updateJoyConMotion(float dt, const GameplaySettings& settings
 
         saber.tipVelocity = posVel * 0.75f + gyroBoost * 0.25f;
         saber.swingSpeed  = glm::length(glm::vec2(saber.tipVelocity.x, saber.tipVelocity.y));
+
+        updateSaberElasticity(saber, safeDt);
         pushTrail(saber);
     };
 

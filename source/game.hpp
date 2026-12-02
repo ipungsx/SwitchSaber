@@ -19,33 +19,45 @@ public:
 
     bool init();
     void shutdown();
-    bool tick(float dt); // Returns false when user chooses to exit
+    bool tick(float dt);
 
 private:
+    const char* L(const char* en, const char* id) const;
+    const char* diffLabel(Difficulty d) const;
+    const char* visualizerLabel(VisualizerStyle v) const;
+
     void refreshLocalSongs();
+    void ensureValidDifficultyForSelected();
+    void cycleDifficultyForSelected(int delta);
     void startSelectedSong(bool requireCalibrationCheck);
     void beginGameplayNow();
 
     // Update handlers
+    void updateAppletWarning(float dt);
     void updateMainMenu(float dt);
     void updateSongSelect(float dt);
     void updateEnchorBrowser(float dt);
+    void updateThemeSelect(float dt);
     void updateCalibration(float dt);
     void updateGameplay(float dt);
     void updatePause(float dt);
     void updateResults(float dt);
     void updateSettings(float dt);
+    void updateAbout(float dt);
     void updateEffects(float dt);
 
     // Render handlers
+    void renderAppletWarning();
     void renderMainMenu();
     void renderSongSelect();
     void renderEnchorBrowser();
+    void renderThemeSelect();
     void renderCalibration();
     void renderGameplay();
     void renderPause();
     void renderResults();
     void renderSettings();
+    void renderAbout();
     void renderTopStatusBar();
 
     // Gameplay slash helpers
@@ -58,23 +70,25 @@ private:
     AudioEngine  m_audio;
     EnchorClient m_enchor;
 
-    AppScreen        m_screen        = AppScreen::MainMenu;
-    AppScreen        m_calReturnTo   = AppScreen::MainMenu;
-    bool             m_pendingLaunch = false;
-    bool             m_shouldExit    = false;
+    AppScreen m_screen        = AppScreen::MainMenu;
+    AppScreen m_calReturnTo   = AppScreen::MainMenu;
+    bool      m_pendingLaunch = false;
+    bool      m_shouldExit    = false;
+    bool      m_isAppletMode  = false;
 
-    float m_timeSec    = 0.0f;
-    float m_fpsSmooth  = 60.0f;
+    float m_timeSec   = 0.0f;
+    float m_fpsSmooth = 60.0f;
 
     // Navigation cursors
-    int        m_menuIdx      = 0;
-    int        m_songIdx      = 0;
-    int        m_enchorIdx    = 0;
-    int        m_enchorPage   = 1;
-    int        m_pauseIdx     = 0;
-    int        m_settingsIdx  = 0;
-    Difficulty m_difficulty   = Difficulty::Hard;
-    bool       m_enchorLoaded = false;
+    int         m_menuIdx      = 0;
+    int         m_songIdx      = 0;
+    int         m_enchorIdx    = 0;
+    int         m_enchorPage   = 1;
+    int         m_themeIdx     = 0;
+    int         m_pauseIdx     = 0;
+    int         m_settingsIdx  = 0;
+    Difficulty  m_difficulty   = Difficulty::Hard;
+    bool        m_enchorLoaded = false;
     std::string m_enchorQuery;
 
     // Song library & active gameplay state

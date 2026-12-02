@@ -14,6 +14,7 @@ namespace {
 
 constexpr float kVirtualW = 1280.0f;
 constexpr float kVirtualH = 720.0f;
+constexpr float kTwoPi    = 6.28318530718f;
 
 const char* kVert3D = R"(
 #version 330 core
@@ -43,25 +44,24 @@ uniform vec3 uColor;
 uniform float uGlow;
 uniform float uAlpha;
 uniform vec3 uCamPos;
+uniform vec3 uFogColor;
 
 out vec4 FragColor;
 
 void main() {
     vec3 N = normalize(vNormal);
-    vec3 L = normalize(vec3(0.35, 0.85, 0.55));
+    vec3 L = normalize(vec3(0.38, 0.88, 0.52));
     vec3 V = normalize(uCamPos - vWorldPos);
 
     float diff = max(dot(N, L), 0.0);
-    float rim  = pow(1.0 - max(dot(N, V), 0.0), 2.4);
+    float rim  = pow(1.0 - max(dot(N, V), 0.0), 2.3);
 
-    vec3 base = uColor * (0.28 + 0.72 * diff);
-    vec3 neon = uColor * (uGlow + rim * 0.95);
+    vec3 base = uColor * (0.34 + 0.66 * diff);
+    vec3 neon = uColor * (uGlow + rim * 0.78);
     vec3 col  = base + neon;
 
-    // Subtle distance fog blending into cyberpunk midnight horizon
-    float dist = clamp((-vWorldPos.z - 14.0) / 36.0, 0.0, 1.0);
-    vec3 fogCol = vec3(0.03, 0.035, 0.08);
-    col = mix(col, fogCol, dist * 0.85);
+    float dist = clamp((-vWorldPos.z - 16.0) / 38.0, 0.0, 1.0);
+    col = mix(col, uFogColor, dist * 0.88);
 
     FragColor = vec4(col, uAlpha);
 }
@@ -151,7 +151,6 @@ GLuint linkProgram(const char* vs, const char* fs) {
     return p;
 }
 
-// Compact crisp 5x7 uppercase/ASCII bitmap font for ultra-fast batched cyberpunk HUD rendering
 struct Glyph5x7 {
     uint8_t rows[7];
 };
@@ -199,6 +198,7 @@ const Glyph5x7& getGlyph(char c) {
         case '8': { static const Glyph5x7 g={{0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}}; return g; }
         case '9': { static const Glyph5x7 g={{0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}}; return g; }
         case ':': { static const Glyph5x7 g={{0x00,0x04,0x04,0x00,0x04,0x04,0x00}}; return g; }
+        case ';': { static const Glyph5x7 g={{0x00,0x04,0x04,0x00,0x04,0x04,0x08}}; return g; }
         case '.': { static const Glyph5x7 g={{0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}}; return g; }
         case ',': { static const Glyph5x7 g={{0x00,0x00,0x00,0x00,0x04,0x04,0x08}}; return g; }
         case '-': { static const Glyph5x7 g={{0x00,0x00,0x00,0x1F,0x00,0x00,0x00}}; return g; }
@@ -222,6 +222,11 @@ const Glyph5x7& getGlyph(char c) {
     }
 }
 
+glm::vec3 evalQuadBezier(const glm::vec3& p0, const glm::vec3& p1, const glm::vec3& p2, float t) {
+    float u = 1.0f - t;
+    return (u * u) * p0 + (2.0f * u * t) * p1 + (t * t) * p2;
+}
+
 } // namespace
 
 Renderer::Renderer() = default;
@@ -238,7 +243,13 @@ glm::vec3 Renderer::noteWorldPosition(int lane, int row, float z) {
 
 bool Renderer::init() {
     m_nwin = nwindowGetDefault();
+#ifdef __SWITCH__
+    m_fbHeight = 1080;
     nwindowSetDimensions(m_nwin, 1920, 1080);
+#else
+    m_fbHeight = 720;
+    nwindowSetDimensions(m_nwin, 1280, 720);
+#endif
 
     m_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     if (!m_display) return false;
@@ -277,11 +288,9 @@ bool Renderer::init() {
     if (!m_context) return false;
 
     eglMakeCurrent(m_display, m_surface, m_surface, m_context);
-    // Lock VSync for smooth tear-free 60 FPS without overclock
     eglSwapInterval(m_display, 1);
 
     if (!gladLoadGL()) return false;
-
     if (!initShaders()) return false;
     initMeshes();
 
@@ -297,6 +306,7 @@ void Renderer::shutdown() {
     destroyMesh(m_cubeMesh);
     destroyMesh(m_diamondMesh);
     destroyMesh(m_wideBarMesh);
+    destroyMesh(m_pyramidMesh);
     destroyMesh(m_arrowMesh);
     destroyMesh(m_dotMesh);
     destroyMesh(m_cylinderMesh);
@@ -322,20 +332,21 @@ void Renderer::shutdown() {
 }
 
 bool Renderer::initShaders() {
-    m_prog3D = linkProgram(kVert3D, kFrag3D);
+    m_prog3D    = linkProgram(kVert3D, kFrag3D);
     m_progCol3D = linkProgram(kVertCol3D, kFragCol3D);
-    m_prog2D = linkProgram(kVert2D, kFrag2D);
+    m_prog2D    = linkProgram(kVert2D, kFrag2D);
     if (!m_prog3D || !m_progCol3D || !m_prog2D) return false;
 
-    m_locMVP    = glGetUniformLocation(m_prog3D, "uMVP");
-    m_locModel  = glGetUniformLocation(m_prog3D, "uModel");
-    m_locColor  = glGetUniformLocation(m_prog3D, "uColor");
-    m_locGlow   = glGetUniformLocation(m_prog3D, "uGlow");
-    m_locAlpha  = glGetUniformLocation(m_prog3D, "uAlpha");
-    m_locCamPos = glGetUniformLocation(m_prog3D, "uCamPos");
+    m_locMVP      = glGetUniformLocation(m_prog3D, "uMVP");
+    m_locModel    = glGetUniformLocation(m_prog3D, "uModel");
+    m_locColor    = glGetUniformLocation(m_prog3D, "uColor");
+    m_locGlow     = glGetUniformLocation(m_prog3D, "uGlow");
+    m_locAlpha    = glGetUniformLocation(m_prog3D, "uAlpha");
+    m_locCamPos   = glGetUniformLocation(m_prog3D, "uCamPos");
+    m_locFogColor = glGetUniformLocation(m_prog3D, "uFogColor");
 
-    m_locColVP  = glGetUniformLocation(m_progCol3D, "uVP");
-    m_locOrtho  = glGetUniformLocation(m_prog2D, "uOrtho");
+    m_locColVP = glGetUniformLocation(m_progCol3D, "uVP");
+    m_locOrtho = glGetUniformLocation(m_prog2D, "uOrtho");
     return true;
 }
 
@@ -378,14 +389,14 @@ void Renderer::initMeshes() {
         }
     };
 
-    // 1. Standard Cube
+    // 1. Cube
     {
         std::vector<Vertex3D> v;
         addBox(v, 0.28f, 0.28f, 0.28f);
         m_cubeMesh = uploadMesh(v);
     }
 
-    // 2. Diamond Prism (45-deg rotated faceted block for diagonal accents)
+    // 2. Diamond Prism
     {
         std::vector<Vertex3D> v;
         addBox(v, 0.25f, 0.25f, 0.26f);
@@ -397,23 +408,42 @@ void Renderer::initMeshes() {
         m_diamondMesh = uploadMesh(v);
     }
 
-    // 3. Wide Bar (chord/heavy beat accent)
+    // 3. Wide Bar
     {
         std::vector<Vertex3D> v;
         addBox(v, 0.36f, 0.22f, 0.26f);
         m_wideBarMesh = uploadMesh(v);
     }
 
-    // 4. Glowing Directional Cut Arrow Chevron (pointing UP by default)
+    // 4. Pyramid (Mountains, Pine Trees, Village Roofs, Pagodas, Crystals)
+    {
+        std::vector<Vertex3D> v;
+        glm::vec3 apex(0.0f, 1.0f, 0.0f);
+        glm::vec3 b[4] = {
+            {-0.5f, 0.0f,  0.5f},
+            { 0.5f, 0.0f,  0.5f},
+            { 0.5f, 0.0f, -0.5f},
+            {-0.5f, 0.0f, -0.5f}
+        };
+        for (int i = 0; i < 4; ++i) {
+            glm::vec3 p0 = b[i];
+            glm::vec3 p1 = b[(i + 1) % 4];
+            glm::vec3 n  = glm::normalize(glm::cross(p1 - p0, apex - p0));
+            v.push_back({p0, n});
+            v.push_back({p1, n});
+            v.push_back({apex, n});
+        }
+        m_pyramidMesh = uploadMesh(v);
+    }
+
+    // 5. Cut Arrow Chevron
     {
         std::vector<Vertex3D> v;
         glm::vec3 n(0, 0, 1);
         float z = 0.01f;
-        // Upper chevron triangle
         v.push_back({{ 0.00f,  0.18f, z}, n});
         v.push_back({{-0.17f, -0.02f, z}, n});
         v.push_back({{ 0.17f, -0.02f, z}, n});
-        // Inner accent bar below chevron
         v.push_back({{-0.11f, -0.07f, z}, n});
         v.push_back({{ 0.11f, -0.07f, z}, n});
         v.push_back({{ 0.11f, -0.14f, z}, n});
@@ -423,15 +453,15 @@ void Renderer::initMeshes() {
         m_arrowMesh = uploadMesh(v);
     }
 
-    // 5. Omni-Direction Dot (octagonal glowing core)
+    // 6. Omni-Direction Dot
     {
         std::vector<Vertex3D> v;
         glm::vec3 n(0, 0, 1);
         float z = 0.01f;
         float r = 0.12f;
         for (int i = 0; i < 8; ++i) {
-            float a0 = static_cast<float>(i) * (6.2831853f / 8.0f);
-            float a1 = static_cast<float>(i + 1) * (6.2831853f / 8.0f);
+            float a0 = static_cast<float>(i) * (kTwoPi / 8.0f);
+            float a1 = static_cast<float>(i + 1) * (kTwoPi / 8.0f);
             v.push_back({{0.0f, 0.0f, z}, n});
             v.push_back({{std::cos(a0) * r, std::sin(a0) * r, z}, n});
             v.push_back({{std::cos(a1) * r, std::sin(a1) * r, z}, n});
@@ -439,13 +469,13 @@ void Renderer::initMeshes() {
         m_dotMesh = uploadMesh(v);
     }
 
-    // 6. Cylinder along +Z (0..1) for saber hilts & laser blades
+    // 7. Cylinder along +Z (0..1)
     {
         std::vector<Vertex3D> v;
         constexpr int segs = 12;
         for (int i = 0; i < segs; ++i) {
-            float a0 = static_cast<float>(i) * (6.2831853f / segs);
-            float a1 = static_cast<float>(i + 1) * (6.2831853f / segs);
+            float a0 = static_cast<float>(i) * (kTwoPi / segs);
+            float a1 = static_cast<float>(i + 1) * (kTwoPi / segs);
             glm::vec3 n0(std::cos(a0), std::sin(a0), 0.0f);
             glm::vec3 n1(std::cos(a1), std::sin(a1), 0.0f);
             glm::vec3 p00(n0.x, n0.y, 0.0f);
@@ -458,7 +488,7 @@ void Renderer::initMeshes() {
         m_cylinderMesh = uploadMesh(v);
     }
 
-    // Dynamic 3D colored batch VAO
+    // Dynamic 3D VAO
     glGenVertexArrays(1, &m_dyn3DVao);
     glGenBuffers(1, &m_dyn3DVbo);
     glBindVertexArray(m_dyn3DVao);
@@ -481,27 +511,66 @@ void Renderer::initMeshes() {
     glBindVertexArray(0);
 }
 
-void Renderer::beginFrame(float timeSec, float beatEnergy) {
-    bool docked = (appletGetOperationMode() == AppletOperationMode_Console);
-    if (docked != m_isDocked) {
-        m_isDocked = docked;
-        m_width  = docked ? 1920 : 1280;
-        m_height = docked ? 1080 : 720;
-        nwindowSetCrop(m_nwin, 0, 0, m_width, m_height);
+void Renderer::renderSkyBackdrop(const ThemeSpec& spec, float beatEnergy) {
+    glDisable(GL_DEPTH_TEST);
+    glDepthMask(GL_FALSE);
+    m_uiVerts.clear();
+
+    float p = beatEnergy * 0.04f;
+    glm::vec4 topCol(spec.skyTop + glm::vec3(p * 0.4f, p * 0.3f, p * 0.6f), 1.0f);
+    glm::vec4 horCol(spec.skyHorizon + glm::vec3(p * 0.5f, p * 0.35f, p * 0.45f), 1.0f);
+    glm::vec4 groundCol(spec.isBright ? (spec.fogColor * 0.45f) : (spec.skyTop * 0.7f), 1.0f);
+
+    // Upper sky gradient (top -> horizon)
+    pushQuad2D(0.0f, 0.0f, kVirtualW, kVirtualH * 0.58f, topCol, topCol, horCol, horCol);
+    // Lower horizon to ground tint
+    pushQuad2D(0.0f, kVirtualH * 0.58f, kVirtualW, kVirtualH, horCol, horCol, groundCol, groundCol);
+
+    // Glowing sun / moon orb for outdoor themes
+    if (spec.isBright) {
+        float sx = kVirtualW * 0.5f;
+        float sy = kVirtualH * 0.38f;
+        float sr = 58.0f + beatEnergy * 8.0f;
+        glm::vec4 sunCol(1.0f, 0.94f, 0.78f, 0.55f);
+        glm::vec4 rimCol(spec.skyHorizon, 0.0f);
+        constexpr int segs = 24;
+        for (int i = 0; i < segs; ++i) {
+            float a0 = static_cast<float>(i) * (kTwoPi / segs);
+            float a1 = static_cast<float>(i + 1) * (kTwoPi / segs);
+            m_uiVerts.push_back({{sx, sy}, sunCol});
+            m_uiVerts.push_back({{sx + std::cos(a0) * sr, sy + std::sin(a0) * sr}, rimCol});
+            m_uiVerts.push_back({{sx + std::cos(a1) * sr, sy + std::sin(a1) * sr}, rimCol});
+        }
     }
 
-    glViewport(0, 0, m_width, m_height);
+    flushUI();
+    glDepthMask(GL_TRUE);
+    glEnable(GL_DEPTH_TEST);
+}
 
-    // Subtle beat-reactive midnight cyberpunk sky pulse
-    float p = beatEnergy * 0.04f;
-    glClearColor(palette::DeepBg.r + p * 0.5f, palette::DeepBg.g + p * 0.2f, palette::DeepBg.b + p, 1.0f);
+void Renderer::beginFrame(float timeSec, float beatEnergy, StageTheme theme) {
+    // CRITICAL Switch fullscreen crop & viewport fix:
+    // nwindowSetCrop crops from TOP-LEFT of the 1920x1080 surface, while glViewport uses BOTTOM-LEFT origin.
+    bool docked = (appletGetOperationMode() == AppletOperationMode_Console);
+    m_isDocked  = docked;
+    m_width     = docked ? 1920 : 1280;
+    m_height    = docked ? 1080 : 720;
+
+    nwindowSetCrop(m_nwin, 0, 0, m_width, m_height);
+    glViewport(0, m_fbHeight - m_height, m_width, m_height);
+
+    m_activeThemeSpec = getThemeSpec(theme);
+    m_fogColor        = m_activeThemeSpec.fogColor;
+
+    glClearColor(m_activeThemeSpec.skyTop.r, m_activeThemeSpec.skyTop.g, m_activeThemeSpec.skyTop.b, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // Subtle camera breathing
-    float sway = std::sin(timeSec * 0.55f) * 0.05f;
+    renderSkyBackdrop(m_activeThemeSpec, beatEnergy);
+
+    float sway = std::sin(timeSec * 0.55f) * 0.045f;
     m_camPos = glm::vec3(sway, 1.78f, 3.25f);
     m_view = glm::lookAt(m_camPos, glm::vec3(0.0f, 1.25f, -8.0f), glm::vec3(0.0f, 1.0f, 0.0f));
-    m_proj = glm::perspective(glm::radians(58.0f), static_cast<float>(m_width) / static_cast<float>(m_height), 0.1f, 80.0f);
+    m_proj = glm::perspective(glm::radians(58.0f), static_cast<float>(m_width) / static_cast<float>(m_height), 0.1f, 85.0f);
     m_vp   = m_proj * m_view;
 
     glEnable(GL_DEPTH_TEST);
@@ -521,9 +590,30 @@ void Renderer::drawMesh3D(const Mesh& mesh, const glm::mat4& model, const glm::v
     glUniform1f(m_locGlow, glow);
     glUniform1f(m_locAlpha, alpha);
     glUniform3fv(m_locCamPos, 1, glm::value_ptr(m_camPos));
+    glUniform3fv(m_locFogColor, 1, glm::value_ptr(m_fogColor));
 
     glBindVertexArray(mesh.vao);
     glDrawArrays(GL_TRIANGLES, 0, mesh.count);
+}
+
+void Renderer::drawCylinderSegment(const glm::vec3& p0, const glm::vec3& p1, float radius,
+                                   const glm::vec3& color, float glow, float alpha) {
+    glm::vec3 dir = p1 - p0;
+    float len = glm::length(dir);
+    if (len < 0.001f) return;
+    glm::vec3 fwd    = dir / len;
+    glm::vec3 up     = (std::fabs(fwd.y) < 0.95f) ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
+    glm::vec3 right  = glm::normalize(glm::cross(up, fwd));
+    glm::vec3 realUp = glm::cross(fwd, right);
+
+    glm::mat4 basis(1.0f);
+    basis[0] = glm::vec4(right, 0.0f);
+    basis[1] = glm::vec4(realUp, 0.0f);
+    basis[2] = glm::vec4(fwd, 0.0f);
+
+    glm::mat4 m = glm::translate(glm::mat4(1.0f), p0) * basis;
+    m = glm::scale(m, glm::vec3(radius, radius, len * 1.04f));
+    drawMesh3D(m_cylinderMesh, m, color, glow, alpha);
 }
 
 void Renderer::flushColor3D(GLenum mode) {
@@ -537,88 +627,397 @@ void Renderer::flushColor3D(GLenum mode) {
     m_dyn3DVerts.clear();
 }
 
-void Renderer::renderCyberpunkStage(float timeSec, float beatEnergy, float scrollSpeed) {
+void Renderer::renderStage(float timeSec, float beatEnergy, float scrollSpeed, StageTheme theme) {
+    const ThemeSpec spec = getThemeSpec(theme);
     float scrollZ = std::fmod(timeSec * scrollSpeed, 2.0f);
 
-    // 1. Synthwave Perspective Neon Floor Grid
-    m_dyn3DVerts.clear();
-    glm::vec4 gridCyan(palette::Cyan, 0.34f + beatEnergy * 0.25f);
-    glm::vec4 gridPurp(palette::Purple, 0.45f + beatEnergy * 0.25f);
-    glm::vec4 railCyan(palette::Cyan, 0.85f);
-    glm::vec4 railMag(palette::Magenta, 0.85f);
+    // 1. Solid Ground / Highway Runway Strip for outdoor & dark worlds
+    {
+        glm::vec3 roadCol = spec.isBright ? glm::vec3(0.14f, 0.17f, 0.24f) : glm::vec3(0.03f, 0.035f, 0.075f);
+        glm::mat4 roadM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.05f, -22.0f));
+        roadM = glm::scale(roadM, glm::vec3(6.4f, 0.10f, 100.0f));
+        drawMesh3D(m_cubeMesh, roadM, roadCol, 0.02f, 0.92f);
 
-    // Longitudinal grid lines
-    for (int i = -10; i <= 10; ++i) {
-        float x = static_cast<float>(i) * 1.1f;
-        glm::vec4 col = (std::abs(i) <= 2) ? gridCyan : gridPurp;
-        m_dyn3DVerts.push_back({{x, 0.0f,  4.0f}, col});
-        m_dyn3DVerts.push_back({{x, 0.0f, -52.0f}, glm::vec4(col.r, col.g, col.b, 0.0f)});
+        // Outer terrain ground plane for bright natural landscapes
+        if (theme == StageTheme::AlpineMountains) {
+            glm::mat4 snowM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.14f, -24.0f));
+            snowM = glm::scale(snowM, glm::vec3(90.0f, 0.10f, 110.0f));
+            drawMesh3D(m_cubeMesh, snowM, glm::vec3(0.84f, 0.91f, 0.98f), 0.08f, 1.0f);
+        } else if (theme == StageTheme::SunsetVillage) {
+            glm::mat4 hillM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.14f, -24.0f));
+            hillM = glm::scale(hillM, glm::vec3(90.0f, 0.10f, 110.0f));
+            drawMesh3D(m_cubeMesh, hillM, glm::vec3(0.28f, 0.36f, 0.18f), 0.04f, 1.0f);
+        } else if (theme == StageTheme::EmeraldValley) {
+            glm::mat4 grassM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.14f, -24.0f));
+            grassM = glm::scale(grassM, glm::vec3(90.0f, 0.10f, 110.0f));
+            drawMesh3D(m_cubeMesh, grassM, glm::vec3(0.22f, 0.62f, 0.30f), 0.06f, 1.0f);
+        } else if (theme == StageTheme::SakuraDawn) {
+            glm::mat4 sakM = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, -0.14f, -24.0f));
+            sakM = glm::scale(sakM, glm::vec3(90.0f, 0.10f, 110.0f));
+            drawMesh3D(m_cubeMesh, sakM, glm::vec3(0.45f, 0.36f, 0.48f), 0.06f, 1.0f);
+        }
     }
-    // Transverse scrolling lines
+
+    // 2. Perspective Track Grid & Left/Right Saber Rails
+    m_dyn3DVerts.clear();
+    glm::vec4 grid1(spec.gridPrimary,   spec.isBright ? 0.55f : (0.38f + beatEnergy * 0.25f));
+    glm::vec4 grid2(spec.gridSecondary, spec.isBright ? 0.35f : (0.45f + beatEnergy * 0.25f));
+    glm::vec4 railL(spec.leftColor,  0.92f);
+    glm::vec4 railR(spec.rightColor, 0.92f);
+
+    int maxLines = spec.isBright ? 3 : 10;
+    for (int i = -maxLines; i <= maxLines; ++i) {
+        float x = static_cast<float>(i) * (spec.isBright ? 0.58f : 1.1f);
+        glm::vec4 col = (std::abs(i) <= 2) ? grid1 : grid2;
+        m_dyn3DVerts.push_back({{x, 0.02f,  4.0f}, col});
+        m_dyn3DVerts.push_back({{x, 0.02f, -52.0f}, glm::vec4(col.r, col.g, col.b, 0.0f)});
+    }
+    float spanX = spec.isBright ? 1.80f : 11.0f;
     for (int i = 0; i < 28; ++i) {
         float z = 4.0f - static_cast<float>(i) * 2.0f + scrollZ;
         float fade = std::clamp(1.0f - (-z / 50.0f), 0.05f, 1.0f);
-        glm::vec4 col(palette::Purple.r, palette::Purple.g, palette::Purple.b, fade * (0.45f + beatEnergy * 0.3f));
-        m_dyn3DVerts.push_back({{-11.0f, 0.0f, z}, col});
-        m_dyn3DVerts.push_back({{ 11.0f, 0.0f, z}, col});
+        glm::vec4 col(spec.gridSecondary, fade * (spec.isBright ? 0.42f : (0.45f + beatEnergy * 0.3f)));
+        m_dyn3DVerts.push_back({{-spanX, 0.02f, z}, col});
+        m_dyn3DVerts.push_back({{ spanX, 0.02f, z}, col});
     }
-    // Glowing track highway side rails
-    m_dyn3DVerts.push_back({{-1.75f, 0.02f,  3.0f}, railCyan});
-    m_dyn3DVerts.push_back({{-1.75f, 0.02f, -48.0f}, glm::vec4(palette::Cyan, 0.0f)});
-    m_dyn3DVerts.push_back({{ 1.75f, 0.02f,  3.0f}, railMag});
-    m_dyn3DVerts.push_back({{ 1.75f, 0.02f, -48.0f}, glm::vec4(palette::Magenta, 0.0f)});
 
-    // Hit-plane neon floor marker at Z = 0
-    glm::vec4 hitLine(1.0f, 1.0f, 1.0f, 0.55f + beatEnergy * 0.35f);
-    m_dyn3DVerts.push_back({{-1.75f, 0.03f, 0.0f}, hitLine});
-    m_dyn3DVerts.push_back({{ 1.75f, 0.03f, 0.0f}, hitLine});
+    m_dyn3DVerts.push_back({{-1.78f, 0.03f,  3.0f}, railL});
+    m_dyn3DVerts.push_back({{-1.78f, 0.03f, -48.0f}, glm::vec4(spec.leftColor, 0.0f)});
+    m_dyn3DVerts.push_back({{ 1.78f, 0.03f,  3.0f}, railR});
+    m_dyn3DVerts.push_back({{ 1.78f, 0.03f, -48.0f}, glm::vec4(spec.rightColor, 0.0f)});
 
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    glm::vec4 hitLine(1.0f, 1.0f, 1.0f, 0.65f + beatEnergy * 0.30f);
+    m_dyn3DVerts.push_back({{-1.78f, 0.04f, 0.0f}, hitLine});
+    m_dyn3DVerts.push_back({{ 1.78f, 0.04f, 0.0f}, hitLine});
+
+    glBlendFunc(GL_SRC_ALPHA, spec.isBright ? GL_ONE_MINUS_SRC_ALPHA : GL_ONE);
     flushColor3D(GL_LINES);
-
-    // 2. Cyberpunk Neon Tunnel Arches & Beat-Reactive Equalizer Towers
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    for (int i = 0; i < 8; ++i) {
-        float z = -static_cast<float>(i) * 6.5f + std::fmod(timeSec * scrollSpeed, 6.5f) - 2.0f;
-        float pulse = 0.25f + beatEnergy * 0.55f;
-        glm::vec3 archCol = (i % 2 == 0) ? palette::Cyan : palette::Magenta;
 
-        // Left & Right neon vertical pillars
-        float pillarH = 3.2f + std::sin(timeSec * 3.0f + i * 0.9f) * 0.6f + beatEnergy * 1.4f;
-        glm::mat4 mL = glm::translate(glm::mat4(1.0f), glm::vec3(-4.2f, pillarH * 0.5f, z));
-        mL = glm::scale(mL, glm::vec3(0.32f, pillarH * 1.8f, 0.32f));
-        drawMesh3D(m_cubeMesh, mL, archCol * 0.7f, pulse, 0.92f);
+    // 3. Theme-Specific 3D World Scenery!
+    float propScroll = std::fmod(timeSec * scrollSpeed, 7.0f);
+    if (theme == StageTheme::CyberpunkCity) {
+        for (int i = 0; i < 8; ++i) {
+            float z = -static_cast<float>(i) * 7.0f + propScroll - 2.0f;
+            float pulse = 0.25f + beatEnergy * 0.55f;
+            glm::vec3 cL = (i % 2 == 0) ? spec.leftColor  : spec.rightColor;
+            glm::vec3 cR = (i % 2 == 0) ? spec.rightColor : spec.leftColor;
+            float h = 3.4f + std::sin(timeSec * 2.8f + i * 0.9f) * 0.6f + beatEnergy * 1.2f;
 
-        glm::mat4 mR = glm::translate(glm::mat4(1.0f), glm::vec3(4.2f, pillarH * 0.5f, z));
-        mR = glm::scale(mR, glm::vec3(0.32f, pillarH * 1.8f, 0.32f));
-        drawMesh3D(m_cubeMesh, mR, ((i % 2 == 0) ? palette::Magenta : palette::Cyan) * 0.7f, pulse, 0.92f);
+            // Neon pillars
+            glm::mat4 mL = glm::translate(glm::mat4(1.0f), glm::vec3(-4.2f, h * 0.5f, z));
+            mL = glm::scale(mL, glm::vec3(0.32f, h * 1.8f, 0.32f));
+            drawMesh3D(m_cubeMesh, mL, cL * 0.72f, pulse, 0.94f);
 
-        // Overhead cyber arch beam
-        glm::mat4 mTop = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 4.6f, z));
-        mTop = glm::scale(mTop, glm::vec3(15.5f, 0.16f, 0.25f));
-        drawMesh3D(m_cubeMesh, mTop, palette::Purple, 0.35f + beatEnergy * 0.4f, 0.85f);
+            glm::mat4 mR = glm::translate(glm::mat4(1.0f), glm::vec3(4.2f, h * 0.5f, z));
+            mR = glm::scale(mR, glm::vec3(0.32f, h * 1.8f, 0.32f));
+            drawMesh3D(m_cubeMesh, mR, cR * 0.72f, pulse, 0.94f);
+
+            // Background cyber skyline towers
+            float bh = 5.0f + static_cast<float>((i * 7) % 5) * 1.8f;
+            glm::mat4 bL = glm::translate(glm::mat4(1.0f), glm::vec3(-8.5f, bh * 0.5f, z - 2.0f));
+            bL = glm::scale(bL, glm::vec3(2.8f, bh * 1.8f, 2.8f));
+            drawMesh3D(m_cubeMesh, bL, glm::vec3(0.08f, 0.10f, 0.20f), 0.12f, 1.0f);
+
+            glm::mat4 bR = glm::translate(glm::mat4(1.0f), glm::vec3(8.5f, bh * 0.45f, z - 1.0f));
+            bR = glm::scale(bR, glm::vec3(2.8f, bh * 1.6f, 2.8f));
+            drawMesh3D(m_cubeMesh, bR, glm::vec3(0.10f, 0.08f, 0.20f), 0.12f, 1.0f);
+
+            // Overhead neon arch beam
+            glm::mat4 mTop = glm::translate(glm::mat4(1.0f), glm::vec3(0.0f, 4.7f, z));
+            mTop = glm::scale(mTop, glm::vec3(15.2f, 0.16f, 0.24f));
+            drawMesh3D(m_cubeMesh, mTop, spec.accentColor, 0.35f + beatEnergy * 0.4f, 0.88f);
+        }
+    } else if (theme == StageTheme::AlpineMountains) {
+        for (int i = 0; i < 8; ++i) {
+            float z = -static_cast<float>(i) * 7.0f + propScroll - 2.0f;
+            // Towering snow-capped mountain peaks on left & right
+            for (int side = -1; side <= 1; side += 2) {
+                float mh = 7.5f + static_cast<float>((i * 3 + (side > 0 ? 2 : 0)) % 4) * 2.1f;
+                float mx = static_cast<float>(side) * (10.5f + static_cast<float>(i % 2) * 2.2f);
+                glm::mat4 baseM = glm::translate(glm::mat4(1.0f), glm::vec3(mx, -0.1f, z - 2.0f));
+                baseM = glm::scale(baseM, glm::vec3(11.0f, mh, 10.0f));
+                drawMesh3D(m_pyramidMesh, baseM, glm::vec3(0.36f, 0.46f, 0.58f), 0.05f, 1.0f);
+
+                // Snow cap tip
+                glm::mat4 capM = glm::translate(glm::mat4(1.0f), glm::vec3(mx, mh * 0.62f, z - 2.0f));
+                capM = glm::scale(capM, glm::vec3(4.3f, mh * 0.40f, 4.0f));
+                drawMesh3D(m_pyramidMesh, capM, glm::vec3(0.95f, 0.98f, 1.00f), 0.18f, 1.0f);
+
+                // Evergreen pine trees closer to the glacier track
+                float tx = static_cast<float>(side) * (3.9f + static_cast<float>((i + 1) % 2) * 1.1f);
+                glm::mat4 trunk = glm::translate(glm::mat4(1.0f), glm::vec3(tx, 0.35f, z));
+                trunk = glm::scale(trunk, glm::vec3(0.32f, 1.3f, 0.32f));
+                drawMesh3D(m_cubeMesh, trunk, glm::vec3(0.35f, 0.22f, 0.14f), 0.02f, 1.0f);
+
+                glm::mat4 pine = glm::translate(glm::mat4(1.0f), glm::vec3(tx, 0.65f, z));
+                pine = glm::scale(pine, glm::vec3(1.55f, 2.6f + beatEnergy * 0.3f, 1.55f));
+                drawMesh3D(m_pyramidMesh, pine, glm::vec3(0.10f, 0.42f, 0.28f), 0.06f, 1.0f);
+            }
+        }
+    } else if (theme == StageTheme::SunsetVillage) {
+        for (int i = 0; i < 8; ++i) {
+            float z = -static_cast<float>(i) * 7.0f + propScroll - 2.0f;
+            for (int side = -1; side <= 1; side += 2) {
+                // Distant warm hills
+                float hx = static_cast<float>(side) * 12.0f;
+                glm::mat4 hill = glm::translate(glm::mat4(1.0f), glm::vec3(hx, -0.1f, z - 3.0f));
+                hill = glm::scale(hill, glm::vec3(14.0f, 5.2f, 12.0f));
+                drawMesh3D(m_pyramidMesh, hill, glm::vec3(0.38f, 0.42f, 0.20f), 0.05f, 1.0f);
+
+                // Cozy wooden village cottages alternating with trees
+                float cx = static_cast<float>(side) * 5.0f;
+                if ((i + (side > 0 ? 1 : 0)) % 2 == 0) {
+                    glm::mat4 wall = glm::translate(glm::mat4(1.0f), glm::vec3(cx, 0.85f, z));
+                    wall = glm::scale(wall, glm::vec3(3.2f, 3.0f, 3.2f));
+                    drawMesh3D(m_cubeMesh, wall, glm::vec3(0.86f, 0.76f, 0.62f), 0.06f, 1.0f);
+
+                    glm::mat4 roof = glm::translate(glm::mat4(1.0f), glm::vec3(cx, 1.65f, z));
+                    roof = glm::scale(roof, glm::vec3(2.4f, 1.4f, 2.4f));
+                    drawMesh3D(m_pyramidMesh, roof, glm::vec3(0.72f, 0.26f, 0.16f), 0.08f, 1.0f);
+
+                    // Warm glowing cottage window facing the road
+                    glm::mat4 win = glm::translate(glm::mat4(1.0f), glm::vec3(cx - static_cast<float>(side) * 0.92f, 0.92f, z));
+                    win = glm::scale(win, glm::vec3(0.15f, 0.9f, 0.9f));
+                    drawMesh3D(m_cubeMesh, win, glm::vec3(1.0f, 0.84f, 0.35f), 0.65f + beatEnergy * 0.35f, 1.0f);
+                } else {
+                    glm::mat4 trunk = glm::translate(glm::mat4(1.0f), glm::vec3(cx * 0.82f, 0.55f, z));
+                    trunk = glm::scale(trunk, glm::vec3(0.45f, 2.0f, 0.45f));
+                    drawMesh3D(m_cubeMesh, trunk, glm::vec3(0.40f, 0.24f, 0.14f), 0.02f, 1.0f);
+
+                    glm::mat4 foliage = glm::translate(glm::mat4(1.0f), glm::vec3(cx * 0.82f, 1.85f, z));
+                    foliage = glm::scale(foliage, glm::vec3(2.4f, 2.2f, 2.4f));
+                    drawMesh3D(m_diamondMesh, foliage, glm::vec3(0.32f, 0.56f, 0.22f), 0.08f, 1.0f);
+                }
+            }
+        }
+    } else if (theme == StageTheme::SakuraDawn) {
+        for (int i = 0; i < 8; ++i) {
+            float z = -static_cast<float>(i) * 7.0f + propScroll - 2.0f;
+            for (int side = -1; side <= 1; side += 2) {
+                float px = static_cast<float>(side) * 5.2f;
+                // Tiered Japanese torii / pagoda silhouette
+                glm::mat4 post = glm::translate(glm::mat4(1.0f), glm::vec3(px, 1.4f, z));
+                post = glm::scale(post, glm::vec3(0.65f, 5.0f, 0.65f));
+                drawMesh3D(m_cubeMesh, post, glm::vec3(0.78f, 0.18f, 0.28f), 0.16f, 1.0f);
+
+                glm::mat4 tier1 = glm::translate(glm::mat4(1.0f), glm::vec3(px, 2.4f, z));
+                tier1 = glm::scale(tier1, glm::vec3(2.8f, 0.85f, 2.8f));
+                drawMesh3D(m_pyramidMesh, tier1, glm::vec3(0.24f, 0.18f, 0.34f), 0.10f, 1.0f);
+
+                glm::mat4 tier2 = glm::translate(glm::mat4(1.0f), glm::vec3(px, 3.2f, z));
+                tier2 = glm::scale(tier2, glm::vec3(2.0f, 0.9f, 2.0f));
+                drawMesh3D(m_pyramidMesh, tier2, glm::vec3(0.24f, 0.18f, 0.34f), 0.10f, 1.0f);
+
+                // Sakura blossom tree canopy
+                float bx = static_cast<float>(side) * 3.4f;
+                glm::mat4 blos = glm::translate(glm::mat4(1.0f), glm::vec3(bx, 2.2f + std::sin(timeSec + i) * 0.12f, z - 3.2f));
+                blos = glm::scale(blos, glm::vec3(2.1f, 1.6f, 2.1f));
+                drawMesh3D(m_diamondMesh, blos, glm::vec3(1.0f, 0.68f, 0.82f), 0.25f + beatEnergy * 0.25f, 0.95f);
+            }
+        }
+    } else if (theme == StageTheme::EmeraldValley) {
+        for (int i = 0; i < 8; ++i) {
+            float z = -static_cast<float>(i) * 7.0f + propScroll - 2.0f;
+            for (int side = -1; side <= 1; side += 2) {
+                // Lush green hills
+                float hx = static_cast<float>(side) * 10.5f;
+                glm::mat4 hill = glm::translate(glm::mat4(1.0f), glm::vec3(hx, -0.1f, z - 2.0f));
+                hill = glm::scale(hill, glm::vec3(11.5f, 4.8f + (i % 3) * 1.1f, 10.5f));
+                drawMesh3D(m_pyramidMesh, hill, glm::vec3(0.18f, 0.64f, 0.32f), 0.08f, 1.0f);
+
+                // Glowing floating emerald crystal lantern obelisks
+                float cx = static_cast<float>(side) * 3.8f;
+                float cy = 1.6f + std::sin(timeSec * 2.5f + i * 1.1f) * 0.35f + beatEnergy * 0.4f;
+                glm::mat4 cry = glm::translate(glm::mat4(1.0f), glm::vec3(cx, cy, z));
+                cry = glm::rotate(cry, timeSec * 1.2f + i, glm::vec3(0, 1, 0));
+                cry = glm::scale(cry, glm::vec3(0.85f, 1.85f, 0.85f));
+                drawMesh3D(m_diamondMesh, cry, glm::vec3(0.20f, 0.95f, 0.72f), 0.45f + beatEnergy * 0.4f, 0.94f);
+            }
+            // Stylized bright puffy sky clouds
+            float clx = std::sin(static_cast<float>(i) * 2.1f) * 11.0f;
+            glm::mat4 cl = glm::translate(glm::mat4(1.0f), glm::vec3(clx, 6.8f + (i % 2) * 1.4f, z - 4.0f));
+            cl = glm::scale(cl, glm::vec3(6.5f, 1.3f, 2.8f));
+            drawMesh3D(m_cubeMesh, cl, glm::vec3(0.96f, 0.98f, 1.0f), 0.32f, 0.88f);
+        }
     }
 }
 
-void Renderer::renderMenuShowcaseSabers(float timeSec, float beatEnergy) {
-    // Dramatic crossing glowing sabers floating in the 3D menu background
+void Renderer::renderMusicVisualizer(VisualizerStyle style,
+                                     const std::array<float, 16>& spectrum,
+                                     const std::array<float, 32>& waveform,
+                                     float timeSec, float beatEnergy, StageTheme theme) {
+    if (style == VisualizerStyle::Off) return;
+    const ThemeSpec spec = getThemeSpec(theme);
+
+    if (style == VisualizerStyle::SpectrumBars) {
+        // 16-band twin 3D glowing frequency equalizer bars lining both flanks of the track
+        for (int i = 0; i < 16; ++i) {
+            float amp = std::max(0.08f, spectrum[i]);
+            float z   = -3.0f - static_cast<float>(i) * 2.15f;
+            float h   = 0.35f + amp * 4.8f;
+            float t   = static_cast<float>(i) / 15.0f;
+            glm::vec3 colL = glm::mix(spec.leftColor,  spec.accentColor, t);
+            glm::vec3 colR = glm::mix(spec.rightColor, spec.accentColor, t);
+
+            glm::mat4 mL = glm::translate(glm::mat4(1.0f), glm::vec3(-2.65f, h * 0.5f, z));
+            mL = glm::scale(mL, glm::vec3(0.42f, h * 1.8f, 0.75f));
+            drawMesh3D(m_cubeMesh, mL, colL, 0.55f + amp * 0.65f, 0.86f);
+
+            glm::mat4 mR = glm::translate(glm::mat4(1.0f), glm::vec3(2.65f, h * 0.5f, z));
+            mR = glm::scale(mR, glm::vec3(0.42f, h * 1.8f, 0.75f));
+            drawMesh3D(m_cubeMesh, mR, colR, 0.55f + amp * 0.65f, 0.86f);
+        }
+    } else if (style == VisualizerStyle::PulseRings) {
+        // Concentric beat-pulsing geometric rings marching down the horizon
+        m_dyn3DVerts.clear();
+        constexpr int segs = 12;
+        for (int rIdx = 0; rIdx < 8; ++rIdx) {
+            float amp  = spectrum[(rIdx * 2) % 16];
+            float z    = -4.0f - std::fmod(static_cast<float>(rIdx) * 5.2f + timeSec * 5.5f, 41.6f);
+            float rad  = 2.6f + amp * 1.6f + beatEnergy * 0.35f;
+            float spin = timeSec * (rIdx % 2 == 0 ? 0.45f : -0.45f) + static_cast<float>(rIdx) * 0.3f;
+            glm::vec3 c = (rIdx % 2 == 0) ? spec.leftColor : spec.rightColor;
+            float fade = std::clamp(1.0f - (-z / 44.0f), 0.15f, 1.0f);
+            glm::vec4 col(c, (0.45f + amp * 0.45f) * fade);
+
+            for (int s = 0; s < segs; ++s) {
+                float a0 = spin + static_cast<float>(s) * (kTwoPi / segs);
+                float a1 = spin + static_cast<float>(s + 1) * (kTwoPi / segs);
+                m_dyn3DVerts.push_back({{std::cos(a0) * rad, 1.65f + std::sin(a0) * rad * 0.72f, z}, col});
+                m_dyn3DVerts.push_back({{std::cos(a1) * rad, 1.65f + std::sin(a1) * rad * 0.72f, z}, col});
+            }
+        }
+        glDepthMask(GL_FALSE);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        flushColor3D(GL_LINES);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_TRUE);
+    } else if (style == VisualizerStyle::WaveRibbon) {
+        // Twin flowing 3D stereo waveform energy ribbons curving along left & right flanks
+        m_dyn3DVerts.clear();
+        for (int side = -1; side <= 1; side += 2) {
+            glm::vec3 c = (side < 0) ? spec.leftColor : spec.rightColor;
+            for (int i = 0; i < 31; ++i) {
+                float z0 = -1.5f - static_cast<float>(i) * 1.15f;
+                float z1 = -1.5f - static_cast<float>(i + 1) * 1.15f;
+                float y0 = 2.0f + waveform[i] * 1.35f + std::sin(timeSec * 3.0f + i * 0.35f) * 0.18f;
+                float y1 = 2.0f + waveform[i + 1] * 1.35f + std::sin(timeSec * 3.0f + (i + 1) * 0.35f) * 0.18f;
+                float x  = static_cast<float>(side) * 2.85f;
+                float a0 = 0.75f * (1.0f - static_cast<float>(i) / 31.0f);
+                float a1 = 0.75f * (1.0f - static_cast<float>(i + 1) / 31.0f);
+                glm::vec4 c0(c, a0), c1(c, a1);
+                glm::vec4 w0(1.0f, 1.0f, 1.0f, a0 * 0.8f);
+                glm::vec4 w1(1.0f, 1.0f, 1.0f, a1 * 0.8f);
+
+                m_dyn3DVerts.push_back({{x, y0 - 0.18f, z0}, c0});
+                m_dyn3DVerts.push_back({{x, y0 + 0.18f, z0}, w0});
+                m_dyn3DVerts.push_back({{x, y1 + 0.18f, z1}, w1});
+                m_dyn3DVerts.push_back({{x, y0 - 0.18f, z0}, c0});
+                m_dyn3DVerts.push_back({{x, y1 + 0.18f, z1}, w1});
+                m_dyn3DVerts.push_back({{x, y1 - 0.18f, z1}, c1});
+            }
+        }
+        glDepthMask(GL_FALSE);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        flushColor3D(GL_TRIANGLES);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_TRUE);
+    } else if (style == VisualizerStyle::AuroraColumns) {
+        // Ethereal translucent vertical harmonic aurora curtains shimmering in the background sky
+        m_dyn3DVerts.clear();
+        for (int i = 0; i < 16; ++i) {
+            float amp = std::max(0.12f, spectrum[i]);
+            float u   = (static_cast<float>(i) / 15.0f) * 2.0f - 1.0f;
+            float x0  = u * 16.0f;
+            float x1  = x0 + 2.2f;
+            float z   = -34.0f + std::sin(timeSec * 1.4f + i * 0.6f) * 3.5f;
+            float h   = 4.5f + amp * 9.5f;
+            glm::vec3 col = glm::mix(spec.leftColor, spec.rightColor, (u + 1.0f) * 0.5f);
+            glm::vec4 bot(col, 0.08f + amp * 0.28f);
+            glm::vec4 top(spec.accentColor, 0.0f);
+
+            m_dyn3DVerts.push_back({{x0, 0.8f, z}, bot});
+            m_dyn3DVerts.push_back({{x1, 0.8f, z}, bot});
+            m_dyn3DVerts.push_back({{x1, 0.8f + h, z}, top});
+            m_dyn3DVerts.push_back({{x0, 0.8f, z}, bot});
+            m_dyn3DVerts.push_back({{x1, 0.8f + h, z}, top});
+            m_dyn3DVerts.push_back({{x0, 0.8f + h, z}, top});
+        }
+        glDepthMask(GL_FALSE);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        flushColor3D(GL_TRIANGLES);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glDepthMask(GL_TRUE);
+    }
+}
+
+void Renderer::renderSideFlash3D(float drumEnergy, float timeSec, StageTheme theme) {
+    // Eye-safe drum-reactive atmospheric light beams flanking left and right stage wings
+    float intensity = std::clamp(drumEnergy, 0.0f, 1.0f);
+    if (intensity < 0.04f) return;
+
+    const ThemeSpec spec = getThemeSpec(theme);
+    m_dyn3DVerts.clear();
+
+    for (int i = 0; i < 3; ++i) {
+        float z = -3.5f - static_cast<float>(i) * 8.5f;
+        float sway = std::sin(timeSec * 2.2f + i * 1.3f) * 0.35f;
+        float alpha = intensity * (0.28f - static_cast<float>(i) * 0.05f); // Soft, never harsh
+
+        // Left side upward fan beam
+        glm::vec4 cL(spec.flashLeft, alpha);
+        glm::vec4 cL0(spec.flashLeft, 0.0f);
+        m_dyn3DVerts.push_back({{-4.6f, 0.0f, z}, cL});
+        m_dyn3DVerts.push_back({{-3.2f, 0.0f, z}, cL});
+        m_dyn3DVerts.push_back({{-1.8f + sway, 6.8f, z}, cL0});
+        m_dyn3DVerts.push_back({{-4.6f, 0.0f, z}, cL});
+        m_dyn3DVerts.push_back({{-1.8f + sway, 6.8f, z}, cL0});
+        m_dyn3DVerts.push_back({{-5.4f + sway, 6.8f, z}, cL0});
+
+        // Right side upward fan beam
+        glm::vec4 cR(spec.flashRight, alpha);
+        glm::vec4 cR0(spec.flashRight, 0.0f);
+        m_dyn3DVerts.push_back({{3.2f, 0.0f, z}, cR});
+        m_dyn3DVerts.push_back({{4.6f, 0.0f, z}, cR});
+        m_dyn3DVerts.push_back({{5.4f - sway, 6.8f, z}, cR0});
+        m_dyn3DVerts.push_back({{3.2f, 0.0f, z}, cR});
+        m_dyn3DVerts.push_back({{5.4f - sway, 6.8f, z}, cR0});
+        m_dyn3DVerts.push_back({{1.8f - sway, 6.8f, z}, cR0});
+    }
+
+    glDepthMask(GL_FALSE);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    flushColor3D(GL_TRIANGLES);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_TRUE);
+}
+
+void Renderer::renderMenuShowcaseSabers(float timeSec, float beatEnergy, StageTheme theme) {
+    const ThemeSpec spec = getThemeSpec(theme);
     SaberPose leftS{}, rightS{};
-    float bob = std::sin(timeSec * 2.2f) * 0.08f;
+    float bob   = std::sin(timeSec * 2.2f) * 0.08f;
     float swing = std::sin(timeSec * 1.4f) * 0.12f;
 
-    leftS.hiltPos  = glm::vec3(-1.35f, 1.05f + bob, -1.6f);
-    leftS.bladeDir = glm::normalize(glm::vec3(0.72f + swing, 0.68f, -0.15f));
-    leftS.tipPos   = leftS.hiltPos + leftS.bladeDir * (1.85f + beatEnergy * 0.12f);
+    leftS.hiltPos       = glm::vec3(-1.35f, 1.05f + bob, -1.6f);
+    leftS.bladeDir      = glm::normalize(glm::vec3(0.72f + swing, 0.68f, -0.15f));
+    leftS.tipPos        = leftS.hiltPos + leftS.bladeDir * (1.85f + beatEnergy * 0.12f);
+    leftS.flexTipPos    = leftS.tipPos + glm::vec3(std::cos(timeSec * 2.8f) * 0.06f, 0.04f, 0.0f);
+    leftS.midControlPos = leftS.hiltPos + leftS.bladeDir * 0.95f;
 
-    rightS.hiltPos  = glm::vec3(1.35f, 1.05f - bob, -1.6f);
-    rightS.bladeDir = glm::normalize(glm::vec3(-0.72f - swing, 0.68f, -0.15f));
-    rightS.tipPos   = rightS.hiltPos + rightS.bladeDir * (1.85f + beatEnergy * 0.12f);
+    rightS.hiltPos       = glm::vec3(1.35f, 1.05f - bob, -1.6f);
+    rightS.bladeDir      = glm::normalize(glm::vec3(-0.72f - swing, 0.68f, -0.15f));
+    rightS.tipPos        = rightS.hiltPos + rightS.bladeDir * (1.85f + beatEnergy * 0.12f);
+    rightS.flexTipPos    = rightS.tipPos + glm::vec3(-std::cos(timeSec * 2.8f) * 0.06f, 0.04f, 0.0f);
+    rightS.midControlPos = rightS.hiltPos + rightS.bladeDir * 0.95f;
 
-    renderSaber(leftS, palette::Cyan);
-    renderSaber(rightS, palette::Magenta);
+    renderSaber(leftS,  spec.leftColor);
+    renderSaber(rightS, spec.rightColor);
 }
 
-void Renderer::renderBeatNotes(const std::vector<BeatNote>& notes, float songTime, float noteSpeed) {
+void Renderer::renderBeatNotes(const std::vector<BeatNote>& notes, float songTime, float noteSpeed, StageTheme theme) {
+    const ThemeSpec spec = getThemeSpec(theme);
+
     for (const auto& n : notes) {
         if (n.hit || n.missed) continue;
 
@@ -628,12 +1027,11 @@ void Renderer::renderBeatNotes(const std::vector<BeatNote>& notes, float songTim
         float z = -dt * noteSpeed;
         glm::vec3 pos = noteWorldPosition(n.lane, n.row, z);
 
-        // Smooth pop-in scale when entering from the distance
         float spawnT = std::clamp((2.6f - dt) / 0.35f, 0.0f, 1.0f);
         float scale  = 0.35f + 0.65f * spawnT;
 
-        glm::vec3 col = (n.side == SaberSide::Left) ? palette::Cyan : palette::Magenta;
-        if (n.shape == BlockShape::Mine) col = glm::vec3(1.0f, 0.25f, 0.05f);
+        glm::vec3 col = (n.side == SaberSide::Left) ? spec.leftColor : spec.rightColor;
+        if (n.shape == BlockShape::Mine) col = glm::vec3(0.22f, 0.10f, 0.12f);
 
         glm::mat4 model = glm::translate(glm::mat4(1.0f), pos);
         model = glm::scale(model, glm::vec3(scale));
@@ -642,74 +1040,135 @@ void Renderer::renderBeatNotes(const std::vector<BeatNote>& notes, float songTim
         if (n.shape == BlockShape::Diamond) bodyMesh = &m_diamondMesh;
         else if (n.shape == BlockShape::WideBar) bodyMesh = &m_wideBarMesh;
 
-        drawMesh3D(*bodyMesh, model, col, 0.35f, 0.96f);
+        // Subtle dark outer frame behind the front face on bright themes for crisp edge contrast
+        if (spec.isBright && n.shape != BlockShape::Mine) {
+            glm::mat4 rimM = glm::translate(glm::mat4(1.0f), pos + glm::vec3(0.0f, 0.0f, -0.055f * scale));
+            rimM = glm::scale(rimM, glm::vec3(scale * 1.07f, scale * 1.07f, scale * 0.86f));
+            drawMesh3D(*bodyMesh, rimM, glm::vec3(0.08f, 0.10f, 0.16f), 0.02f, 0.96f);
+        }
 
-        // Crisp high-contrast directional arrow or omni-dot on the front face (+Z)
-        if (n.shape != BlockShape::Mine) {
-            glm::mat4 faceM = glm::translate(glm::mat4(1.0f), pos + glm::vec3(0.0f, 0.0f, 0.29f * scale));
+        drawMesh3D(*bodyMesh, model, col, spec.isBright ? 0.24f : 0.38f, 0.98f);
+
+        if (n.shape == BlockShape::Mine) {
+            // Red glowing hazard core on mines
+            glm::mat4 coreM = glm::translate(glm::mat4(1.0f), pos + glm::vec3(0.0f, 0.0f, 0.29f * scale));
+            coreM = glm::scale(coreM, glm::vec3(scale * 1.1f));
+            drawMesh3D(m_dotMesh, coreM, glm::vec3(1.0f, 0.22f, 0.08f), 1.3f, 1.0f);
+        } else {
+            glm::mat4 faceM = glm::translate(glm::mat4(1.0f), pos + glm::vec3(0.0f, 0.0f, 0.295f * scale));
             faceM = glm::rotate(faceM, glm::radians(n.angleDeg), glm::vec3(0.0f, 0.0f, 1.0f));
             faceM = glm::scale(faceM, glm::vec3(scale));
 
             if (n.direction == CutDirection::Any) {
-                drawMesh3D(m_dotMesh, faceM, palette::White, 1.15f, 1.0f);
+                drawMesh3D(m_dotMesh, faceM, palette::White, 1.25f, 1.0f);
             } else {
-                drawMesh3D(m_arrowMesh, faceM, palette::White, 1.15f, 1.0f);
+                drawMesh3D(m_arrowMesh, faceM, palette::White, 1.25f, 1.0f);
             }
         }
     }
 }
 
 void Renderer::renderSaber(const SaberPose& saber, const glm::vec3& color) {
-    glm::vec3 dir = saber.tipPos - saber.hiltPos;
-    float len = glm::length(dir);
-    if (len < 0.01f) return;
-    glm::vec3 fwd = dir / len;
+    glm::vec3 p0 = saber.hiltPos;
+    glm::vec3 p1 = saber.midControlPos;
+    glm::vec3 p2 = saber.flexTipPos;
 
-    // Build orthonormal basis with +Z = fwd
-    glm::vec3 up = (std::fabs(fwd.y) < 0.95f) ? glm::vec3(0, 1, 0) : glm::vec3(1, 0, 0);
-    glm::vec3 right = glm::normalize(glm::cross(up, fwd));
-    glm::vec3 realUp = glm::cross(fwd, right);
+    // 1. Metallic dark hilt aligned to initial base tangent
+    glm::vec3 baseDir = p1 - p0;
+    float baseLen = glm::length(baseDir);
+    if (baseLen < 0.01f) return;
+    glm::vec3 fwd = baseDir / baseLen;
+    drawCylinderSegment(p0 - fwd * 0.25f, p0 + fwd * 0.02f, 0.038f, glm::vec3(0.20f, 0.23f, 0.30f), 0.16f, 1.0f);
+    // Glowing emitter accent ring
+    drawCylinderSegment(p0 - fwd * 0.03f, p0 + fwd * 0.03f, 0.044f, color, 0.95f, 1.0f);
 
-    glm::mat4 basis(1.0f);
-    basis[0] = glm::vec4(right, 0.0f);
-    basis[1] = glm::vec4(realUp, 0.0f);
-    basis[2] = glm::vec4(fwd, 0.0f);
+    // 2. Flexible curved 8-segment plasma blade (slight bend toward tip on fast swings!)
+    constexpr int kSegs = 8;
+    glm::vec3 pts[kSegs + 1];
+    for (int i = 0; i <= kSegs; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(kSegs);
+        pts[i] = evalQuadBezier(p0, p1, p2, t);
+    }
 
-    // 1. Metallic dark cyberpunk hilt (behind hiltPos)
-    glm::mat4 hiltM = glm::translate(glm::mat4(1.0f), saber.hiltPos - fwd * 0.24f) * basis;
-    hiltM = glm::scale(hiltM, glm::vec3(0.036f, 0.036f, 0.26f));
-    drawMesh3D(m_cylinderMesh, hiltM, glm::vec3(0.18f, 0.20f, 0.28f), 0.12f, 1.0f);
+    // Inner white-hot plasma core (tapers gracefully right at tip)
+    for (int i = 0; i < kSegs; ++i) {
+        float t = static_cast<float>(i) / static_cast<float>(kSegs);
+        float r = (i == kSegs - 1) ? 0.016f : (0.023f - t * 0.004f);
+        drawCylinderSegment(pts[i], pts[i + 1], r, palette::White, 1.55f, 1.0f);
+    }
 
-    // 2. White-hot inner plasma core
-    glm::mat4 coreM = glm::translate(glm::mat4(1.0f), saber.hiltPos) * basis;
-    coreM = glm::scale(coreM, glm::vec3(0.022f, 0.022f, len));
-    drawMesh3D(m_cylinderMesh, coreM, palette::White, 1.4f, 1.0f);
-
-    // 3. Additive outer neon laser glow sheath
+    // Outer neon laser glow sheath (vivid alpha blend on bright daytime skies, additive bloom on dark stages)
     glDepthMask(GL_FALSE);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE);
-    glm::mat4 glowM = glm::translate(glm::mat4(1.0f), saber.hiltPos) * basis;
-    glowM = glm::scale(glowM, glm::vec3(0.056f, 0.056f, len * 1.02f));
-    drawMesh3D(m_cylinderMesh, glowM, color, 1.1f, 0.55f);
+    if (m_activeThemeSpec.isBright) {
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        for (int i = 0; i < kSegs; ++i) {
+            float t = static_cast<float>(i) / static_cast<float>(kSegs);
+            float r = (i == kSegs - 1) ? 0.048f : (0.062f - t * 0.008f);
+            drawCylinderSegment(pts[i], pts[i + 1], r, color, 0.85f, 0.72f);
+        }
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+    } else {
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        for (int i = 0; i < kSegs; ++i) {
+            float t = static_cast<float>(i) / static_cast<float>(kSegs);
+            float r = (i == kSegs - 1) ? 0.046f : (0.060f - t * 0.008f);
+            drawCylinderSegment(pts[i], pts[i + 1], r, color, 1.25f, 0.58f);
+        }
+    }
 
-    // 4. Dynamic glowing motion trail ribbon
+    // 3. Bold, highly visible dual-layer curved saber swing afterimage trail!
     if (saber.trail.size() >= 2) {
+        float speedBoost = std::clamp(0.65f + saber.swingSpeed * 0.14f, 0.65f, 1.25f);
         m_dyn3DVerts.clear();
-        for (size_t i = 0; i + 1 < saber.trail.size(); ++i) {
-            float a0 = (1.0f - static_cast<float>(i) / static_cast<float>(saber.trail.size())) * 0.45f;
-            float a1 = (1.0f - static_cast<float>(i + 1) / static_cast<float>(saber.trail.size())) * 0.45f;
-            glm::vec4 c0(color, a0);
-            glm::vec4 c1(color, a1);
+        const size_t n = saber.trail.size();
+
+        for (size_t i = 0; i + 1 < n; ++i) {
+            float u0 = 1.0f - static_cast<float>(i) / static_cast<float>(n - 1);
+            float u1 = 1.0f - static_cast<float>(i + 1) / static_cast<float>(n - 1);
+            // Smooth cubic falloff so trail stays bright near blade and dissolves cleanly
+            float a0 = std::min(0.84f, (u0 * u0) * 0.78f * speedBoost);
+            float a1 = std::min(0.84f, (u1 * u1) * 0.78f * speedBoost);
 
             const auto& s0 = saber.trail[i];
             const auto& s1 = saber.trail[i + 1];
-            m_dyn3DVerts.push_back({s0.hilt, c0 * 0.3f});
-            m_dyn3DVerts.push_back({s0.tip,  c0});
-            m_dyn3DVerts.push_back({s1.tip,  c1});
 
-            m_dyn3DVerts.push_back({s0.hilt, c0 * 0.3f});
-            m_dyn3DVerts.push_back({s1.tip,  c1});
-            m_dyn3DVerts.push_back({s1.hilt, c1 * 0.3f});
+            // Lower blade sweep (hilt -> mid)
+            glm::vec4 hilt0(color, a0 * 0.25f);
+            glm::vec4 hilt1(color, a1 * 0.25f);
+            glm::vec4 mid0(color,  a0 * 0.72f);
+            glm::vec4 mid1(color,  a1 * 0.72f);
+            glm::vec4 tip0(glm::mix(color, palette::White, 0.35f), a0);
+            glm::vec4 tip1(glm::mix(color, palette::White, 0.35f), a1);
+
+            m_dyn3DVerts.push_back({s0.hilt, hilt0});
+            m_dyn3DVerts.push_back({s0.mid,  mid0});
+            m_dyn3DVerts.push_back({s1.mid,  mid1});
+            m_dyn3DVerts.push_back({s0.hilt, hilt0});
+            m_dyn3DVerts.push_back({s1.mid,  mid1});
+            m_dyn3DVerts.push_back({s1.hilt, hilt1});
+
+            // Upper blade sweep (mid -> flexTip) — strongest glowing crescent afterimage
+            m_dyn3DVerts.push_back({s0.mid, mid0});
+            m_dyn3DVerts.push_back({s0.tip, tip0});
+            m_dyn3DVerts.push_back({s1.tip, tip1});
+            m_dyn3DVerts.push_back({s0.mid, mid0});
+            m_dyn3DVerts.push_back({s1.tip, tip1});
+            m_dyn3DVerts.push_back({s1.mid, mid1});
+
+            // Hot luminous tip rim ribbon (outer 22% of blade) for unmistakable slash arc visibility
+            glm::vec3 innerTip0 = glm::mix(s0.mid, s0.tip, 0.68f);
+            glm::vec3 innerTip1 = glm::mix(s1.mid, s1.tip, 0.68f);
+            glm::vec4 hot0(1.0f, 1.0f, 1.0f, a0 * 0.62f);
+            glm::vec4 hot1(1.0f, 1.0f, 1.0f, a1 * 0.62f);
+            glm::vec4 hotIn0(color, a0 * 0.15f);
+            glm::vec4 hotIn1(color, a1 * 0.15f);
+
+            m_dyn3DVerts.push_back({innerTip0, hotIn0});
+            m_dyn3DVerts.push_back({s0.tip,    hot0});
+            m_dyn3DVerts.push_back({s1.tip,    hot1});
+            m_dyn3DVerts.push_back({innerTip0, hotIn0});
+            m_dyn3DVerts.push_back({s1.tip,    hot1});
+            m_dyn3DVerts.push_back({innerTip1, hotIn1});
         }
         flushColor3D(GL_TRIANGLES);
     }
@@ -719,7 +1178,6 @@ void Renderer::renderSaber(const SaberPose& saber, const glm::vec3& color) {
 }
 
 void Renderer::renderEffects(const std::vector<SlicedHalf>& halves, const std::vector<SparkParticle>& sparks) {
-    // Sliced flying block halves
     for (const auto& h : halves) {
         float t = std::clamp(h.life / h.maxLife, 0.0f, 1.0f);
         glm::mat4 m = glm::translate(glm::mat4(1.0f), h.pos);
@@ -730,15 +1188,14 @@ void Renderer::renderEffects(const std::vector<SlicedHalf>& halves, const std::v
         drawMesh3D(m_cubeMesh, m, h.color, 0.65f, t);
     }
 
-    // Additive spark bursts
     if (!sparks.empty()) {
         m_dyn3DVerts.clear();
         for (const auto& sp : sparks) {
             float t = std::clamp(sp.life / sp.maxLife, 0.0f, 1.0f);
             glm::vec4 col(sp.color, t);
-            glm::vec3 tail = sp.pos - sp.vel * 0.035f;
-            m_dyn3DVerts.push_back({sp.pos,  glm::vec4(1.0f, 1.0f, 1.0f, t)});
-            m_dyn3DVerts.push_back({tail,    col});
+            glm::vec3 tail = sp.pos - sp.vel * 0.038f;
+            m_dyn3DVerts.push_back({sp.pos, glm::vec4(1.0f, 1.0f, 1.0f, t)});
+            m_dyn3DVerts.push_back({tail,   col});
         }
         glDepthMask(GL_FALSE);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE);
@@ -748,28 +1205,29 @@ void Renderer::renderEffects(const std::vector<SlicedHalf>& halves, const std::v
     }
 }
 
-void Renderer::renderCalibrationPreview(const SaberPose& leftSaber, const SaberPose& rightSaber, float progress) {
-    // Draw glowing target alignment ring straight ahead at Z = -2.2
+void Renderer::renderCalibrationPreview(const SaberPose& leftSaber, const SaberPose& rightSaber,
+                                        float progress, StageTheme theme) {
+    const ThemeSpec spec = getThemeSpec(theme);
     m_dyn3DVerts.clear();
     constexpr int segs = 32;
     float r = 0.65f - progress * 0.15f;
-    glm::vec3 ringCol = glm::mix(palette::Cyan, palette::NeonGreen, progress);
+    glm::vec3 ringCol = glm::mix(spec.leftColor, palette::NeonGreen, progress);
     for (int i = 0; i < segs; ++i) {
-        float a0 = static_cast<float>(i) * (6.2831853f / segs);
-        float a1 = static_cast<float>(i + 1) * (6.2831853f / segs);
-        m_dyn3DVerts.push_back({{std::cos(a0) * r, 1.25f + std::sin(a0) * r, -2.0f}, glm::vec4(ringCol, 0.9f)});
-        m_dyn3DVerts.push_back({{std::cos(a1) * r, 1.25f + std::sin(a1) * r, -2.0f}, glm::vec4(ringCol, 0.9f)});
+        float a0 = static_cast<float>(i) * (kTwoPi / segs);
+        float a1 = static_cast<float>(i + 1) * (kTwoPi / segs);
+        m_dyn3DVerts.push_back({{std::cos(a0) * r, 1.25f + std::sin(a0) * r, -2.0f}, glm::vec4(ringCol, 0.92f)});
+        m_dyn3DVerts.push_back({{std::cos(a1) * r, 1.25f + std::sin(a1) * r, -2.0f}, glm::vec4(ringCol, 0.92f)});
     }
     glBlendFunc(GL_SRC_ALPHA, GL_ONE);
     flushColor3D(GL_LINES);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 
-    renderSaber(leftSaber, palette::Cyan);
-    renderSaber(rightSaber, palette::Magenta);
+    renderSaber(leftSaber,  spec.leftColor);
+    renderSaber(rightSaber, spec.rightColor);
 }
 
 //-----------------------------------------------------------------------------
-// 2D Cyberpunk UI Engine
+// 2D UI Engine
 //-----------------------------------------------------------------------------
 
 void Renderer::beginUI() {
@@ -783,14 +1241,16 @@ void Renderer::endUI() {
     glEnable(GL_DEPTH_TEST);
 }
 
-void Renderer::pushQuad2D(float x0, float y0, float x1, float y1, const glm::vec4& cTop, const glm::vec4& cBot) {
-    m_uiVerts.push_back({{x0, y0}, cTop});
-    m_uiVerts.push_back({{x1, y0}, cTop});
-    m_uiVerts.push_back({{x1, y1}, cBot});
+void Renderer::pushQuad2D(float x0, float y0, float x1, float y1,
+                          const glm::vec4& cTL, const glm::vec4& cTR,
+                          const glm::vec4& cBR, const glm::vec4& cBL) {
+    m_uiVerts.push_back({{x0, y0}, cTL});
+    m_uiVerts.push_back({{x1, y0}, cTR});
+    m_uiVerts.push_back({{x1, y1}, cBR});
 
-    m_uiVerts.push_back({{x0, y0}, cTop});
-    m_uiVerts.push_back({{x1, y1}, cBot});
-    m_uiVerts.push_back({{x0, y1}, cBot});
+    m_uiVerts.push_back({{x0, y0}, cTL});
+    m_uiVerts.push_back({{x1, y1}, cBR});
+    m_uiVerts.push_back({{x0, y1}, cBL});
 }
 
 void Renderer::flushUI() {
@@ -805,12 +1265,34 @@ void Renderer::flushUI() {
     m_uiVerts.clear();
 }
 
+void Renderer::drawSideFlashOverlay(float drumEnergy, StageTheme theme) {
+    // Eye-safe feathered glow along left & right screen edges synced to drum beats (capped alpha <= 0.28)
+    float e = std::clamp(drumEnergy, 0.0f, 1.0f);
+    if (e < 0.04f) return;
+
+    const ThemeSpec spec = getThemeSpec(theme);
+    float a = e * 0.28f;
+    float w = 135.0f + e * 65.0f;
+
+    glm::vec4 leftEdge(spec.flashLeft, a);
+    glm::vec4 leftZero(spec.flashLeft, 0.0f);
+    drawRectGradientH(0.0f, 0.0f, w, kVirtualH, leftEdge, leftZero);
+
+    glm::vec4 rightEdge(spec.flashRight, a);
+    glm::vec4 rightZero(spec.flashRight, 0.0f);
+    drawRectGradientH(kVirtualW - w, 0.0f, w, kVirtualH, rightZero, rightEdge);
+}
+
 void Renderer::drawRect(float x, float y, float w, float h, const glm::vec4& color) {
-    pushQuad2D(x, y, x + w, y + h, color, color);
+    pushQuad2D(x, y, x + w, y + h, color, color, color, color);
 }
 
 void Renderer::drawRectGradientV(float x, float y, float w, float h, const glm::vec4& topColor, const glm::vec4& botColor) {
-    pushQuad2D(x, y, x + w, y + h, topColor, botColor);
+    pushQuad2D(x, y, x + w, y + h, topColor, topColor, botColor, botColor);
+}
+
+void Renderer::drawRectGradientH(float x, float y, float w, float h, const glm::vec4& leftColor, const glm::vec4& rightColor) {
+    pushQuad2D(x, y, x + w, y + h, leftColor, rightColor, rightColor, leftColor);
 }
 
 void Renderer::drawNeonBorder(float x, float y, float w, float h, float t, const glm::vec4& color) {
@@ -821,16 +1303,13 @@ void Renderer::drawNeonBorder(float x, float y, float w, float h, float t, const
 }
 
 void Renderer::drawNeonPanel(float x, float y, float w, float h, const glm::vec3& accentColor, float bgAlpha) {
-    // Semi-dark obsidian glass fill with subtle top-to-bottom depth gradient
-    glm::vec4 topBg(0.055f, 0.065f, 0.135f, bgAlpha);
-    glm::vec4 botBg(0.025f, 0.030f, 0.070f, bgAlpha);
+    glm::vec4 topBg(m_activeThemeSpec.panelTopBg, bgAlpha);
+    glm::vec4 botBg(m_activeThemeSpec.panelBotBg, bgAlpha);
     drawRectGradientV(x, y, w, h, topBg, botBg);
 
-    // Outer subtle neon glow + crisp border
-    drawNeonBorder(x - 2.0f, y - 2.0f, w + 4.0f, h + 4.0f, 2.0f, glm::vec4(accentColor, 0.22f));
-    drawNeonBorder(x, y, w, h, 2.0f, glm::vec4(accentColor, 0.85f));
+    drawNeonBorder(x - 2.0f, y - 2.0f, w + 4.0f, h + 4.0f, 2.0f, glm::vec4(accentColor, 0.24f));
+    drawNeonBorder(x, y, w, h, 2.0f, glm::vec4(accentColor, 0.88f));
 
-    // Cyberpunk corner accent brackets
     float b = 14.0f;
     glm::vec4 hi(accentColor, 1.0f);
     drawRect(x, y, b, 3.0f, hi);
@@ -846,7 +1325,7 @@ void Renderer::drawProgressBar(float x, float y, float w, float h, float ratio, 
         drawRectGradientV(x + 2.0f, y + 2.0f, (w - 4.0f) * ratio, h - 4.0f,
                           glm::vec4(fillColor, 1.0f), glm::vec4(fillColor * 0.55f, 1.0f));
     }
-    drawNeonBorder(x, y, w, h, 1.5f, glm::vec4(fillColor, 0.75f));
+    drawNeonBorder(x, y, w, h, 1.5f, glm::vec4(fillColor, 0.78f));
 }
 
 float Renderer::measureTextWidth(float scale, const std::string& text) const {
@@ -871,7 +1350,7 @@ void Renderer::drawText(float x, float y, float scale, const std::string& text, 
                 if (bits & (1 << (4 - col))) {
                     float px = curX + static_cast<float>(col) * scale;
                     float py = y + static_cast<float>(row) * scale;
-                    pushQuad2D(px, py, px + scale, py + scale, color, color);
+                    pushQuad2D(px, py, px + scale, py + scale, color, color, color, color);
                 }
             }
         }
