@@ -1,0 +1,473 @@
+#include "audio.hpp"
+
+#include <SDL.h>
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <mpg123.h>
+#include <opusfile.h>
+#include <vorbis/vorbisfile.h>
+
+namespace ss {
+
+namespace {
+
+constexpr int   kSampleRate = 48000;
+constexpr float kTwoPi      = 6.28318530718f;
+
+struct MemReader {
+    const uint8_t* data = nullptr;
+    size_t         size = 0;
+    size_t         pos  = 0;
+};
+
+size_t ovReadMem(void* ptr, size_t size, size_t nmemb, void* datasource) {
+    auto* r = static_cast<MemReader*>(datasource);
+    size_t bytes = size * nmemb;
+    size_t avail = (r->pos < r->size) ? (r->size - r->pos) : 0;
+    size_t toRead = std::min(bytes, avail);
+    if (toRead > 0) {
+        std::memcpy(ptr, r->data + r->pos, toRead);
+        r->pos += toRead;
+    }
+    return toRead / size;
+}
+
+int ovSeekMem(void* datasource, ogg_int64_t offset, int whence) {
+    auto* r = static_cast<MemReader*>(datasource);
+    int64_t next = 0;
+    if (whence == SEEK_SET) next = offset;
+    else if (whence == SEEK_CUR) next = static_cast<int64_t>(r->pos) + offset;
+    else if (whence == SEEK_END) next = static_cast<int64_t>(r->size) + offset;
+    else return -1;
+    if (next < 0 || static_cast<size_t>(next) > r->size) return -1;
+    r->pos = static_cast<size_t>(next);
+    return 0;
+}
+
+long ovTellMem(void* datasource) {
+    auto* r = static_cast<MemReader*>(datasource);
+    return static_cast<long>(r->pos);
+}
+
+inline int16_t clampS16(float v) {
+    v = std::clamp(v, -1.0f, 1.0f);
+    return static_cast<int16_t>(v * 32000.0f);
+}
+
+} // namespace
+
+AudioEngine::AudioEngine() = default;
+
+AudioEngine::~AudioEngine() {
+    shutdown();
+}
+
+bool AudioEngine::init() {
+    if (m_initialized) return true;
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        return false;
+    }
+
+    mpg123_init();
+
+    SDL_AudioSpec desired{};
+    desired.freq     = kSampleRate;
+    desired.format   = AUDIO_S16SYS;
+    desired.channels = 2;
+    desired.samples  = 1024;
+    desired.callback = &AudioEngine::sdlCallback;
+    desired.userdata = this;
+
+    m_deviceId = SDL_OpenAudioDevice(nullptr, 0, &desired, nullptr, 0);
+    if (m_deviceId == 0) {
+        return false;
+    }
+
+    SDL_PauseAudioDevice(m_deviceId, 0);
+    m_initialized = true;
+    return true;
+}
+
+void AudioEngine::shutdown() {
+    if (!m_initialized) return;
+    stopTrack();
+    if (m_deviceId != 0) {
+        SDL_CloseAudioDevice(m_deviceId);
+        m_deviceId = 0;
+    }
+    mpg123_exit();
+    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    m_initialized = false;
+}
+
+void AudioEngine::startBuiltinTrack(int trackIndex, float bpm, float durationSec) {
+    m_playing.store(false);
+    m_useSynth.store(true);
+    m_synthTrack.store(trackIndex);
+    m_synthBpm.store(bpm);
+    m_synthDuration.store(durationSec);
+    m_playedFrames.store(0);
+    m_paused.store(false);
+    m_playing.store(true);
+}
+
+bool AudioEngine::startExternalAudio(const std::vector<uint8_t>& encodedBytes, const std::string& ext) {
+    m_playing.store(false);
+    if (encodedBytes.empty()) return false;
+
+    std::string low = ext;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    bool decoded = false;
+    if (low == "ogg")       decoded = decodeOgg(encodedBytes);
+    else if (low == "opus") decoded = decodeOpus(encodedBytes);
+    else if (low == "mp3")  decoded = decodeMp3(encodedBytes);
+    else if (low == "wav")  decoded = decodeWav(encodedBytes);
+
+    if (!decoded) return false;
+
+    m_useSynth.store(false);
+    m_playedFrames.store(0);
+    m_paused.store(false);
+    m_playing.store(true);
+    return true;
+}
+
+void AudioEngine::stopTrack() {
+    m_playing.store(false);
+    m_paused.store(false);
+    m_playedFrames.store(0);
+    m_beatEnergy.store(0.0f);
+}
+
+void AudioEngine::setPaused(bool paused) {
+    m_paused.store(paused);
+}
+
+float AudioEngine::getSongTimeSec() const {
+    return static_cast<float>(m_playedFrames.load()) / static_cast<float>(kSampleRate);
+}
+
+void AudioEngine::playSfx(SfxType sfx) {
+    std::lock_guard<std::mutex> lock(m_sfxMutex);
+    for (auto& slot : m_sfxSlots) {
+        if (!slot.active) {
+            slot.type  = sfx;
+            slot.frame = 0;
+            switch (sfx) {
+                case SfxType::MenuMove:      slot.length = kSampleRate / 18; break;
+                case SfxType::MenuConfirm:   slot.length = kSampleRate / 8;  break;
+                case SfxType::SaberSlice:    slot.length = kSampleRate / 7;  break;
+                case SfxType::SaberMiss:     slot.length = kSampleRate / 6;  break;
+                case SfxType::CalibrateTick: slot.length = kSampleRate / 14; break;
+                case SfxType::CalibrateDone: slot.length = kSampleRate / 3;  break;
+            }
+            slot.active = true;
+            return;
+        }
+    }
+}
+
+void AudioEngine::sdlCallback(void* userdata, uint8_t* stream, int len) {
+    auto* engine = static_cast<AudioEngine*>(userdata);
+    auto* out = reinterpret_cast<int16_t*>(stream);
+    int numFrames = len / (2 * static_cast<int>(sizeof(int16_t)));
+    engine->mixAudio(out, numFrames);
+}
+
+void AudioEngine::synthSample(double t, float& outL, float& outR) {
+    int track = m_synthTrack.load();
+    float bpm = m_synthBpm.load();
+    double beatDur = 60.0 / static_cast<double>(bpm);
+    double beatPos = t / beatDur;
+    int beatIdx    = static_cast<int>(beatPos);
+    double beatFrac = beatPos - std::floor(beatPos);
+
+    // 1. Punchy cyberpunk kick on every beat
+    double kickEnv = std::exp(-beatFrac * 14.0);
+    double kickFreq = 46.0 + 110.0 * std::exp(-beatFrac * 28.0);
+    float kick = static_cast<float>(std::sin(kTwoPi * kickFreq * beatFrac * beatDur) * kickEnv * 0.45);
+
+    // 2. Crisp snare on beats 2 and 4
+    float snare = 0.0f;
+    if ((beatIdx % 2) == 1) {
+        double snareEnv = std::exp(-beatFrac * 18.0);
+        uint32_t noiseHash = static_cast<uint32_t>(t * 96000.0) * 1664525u + 1013904223u;
+        float noise = (static_cast<float>(noiseHash & 0xFFFF) / 32768.0f) - 1.0f;
+        float body  = static_cast<float>(std::sin(kTwoPi * 190.0 * t));
+        snare = (noise * 0.65f + body * 0.35f) * static_cast<float>(snareEnv) * 0.24f;
+    }
+
+    // 3. Driving 16th-note cyberpunk bassline
+    static const float kRoots[3][4] = {
+        { 55.00f, 43.65f, 49.00f, 65.41f }, // A1 - F1 - G1 - C2
+        { 61.74f, 49.00f, 55.00f, 73.42f }, // B1 - G1 - A1 - D2
+        { 65.41f, 51.91f, 58.27f, 77.78f }  // C2 - Ab1 - Bb1 - Eb2
+    };
+    int barIdx = (beatIdx / 4) % 4;
+    float bassFreq = kRoots[track % 3][barIdx];
+    double sixteenth = std::fmod(beatPos * 4.0, 1.0);
+    float bassEnv = static_cast<float>(std::exp(-sixteenth * 4.5));
+    double sawPhase = std::fmod(t * bassFreq, 1.0);
+    float bass = (static_cast<float>(sawPhase * 2.0 - 1.0) * 0.55f +
+                  static_cast<float>(std::sin(kTwoPi * bassFreq * t)) * 0.45f) * bassEnv * 0.22f;
+
+    // 4. Neon arpeggio lead (16th notes)
+    static const float kArpMult[8] = { 4.0f, 4.757f, 6.0f, 7.127f, 8.0f, 6.0f, 4.757f, 5.339f };
+    int arpStep = static_cast<int>(beatPos * 4.0) % 8;
+    float leadFreq = bassFreq * kArpMult[(arpStep + track * 2) % 8];
+    float leadEnv = static_cast<float>(std::exp(-sixteenth * 6.0));
+    float leadL = static_cast<float>(std::sin(kTwoPi * leadFreq * t) + 0.35 * std::sin(kTwoPi * leadFreq * 2.003 * t)) * leadEnv * 0.14f;
+    float leadR = static_cast<float>(std::sin(kTwoPi * leadFreq * 0.997 * t) + 0.35 * std::sin(kTwoPi * leadFreq * 2.0 * t)) * leadEnv * 0.14f;
+
+    outL = kick + snare + bass + leadL;
+    outR = kick + snare + bass + leadR;
+}
+
+void AudioEngine::mixAudio(int16_t* outStereo, int numFrames) {
+    bool playing = m_playing.load() && !m_paused.load();
+    bool synth   = m_useSynth.load();
+    uint64_t framePos = m_playedFrames.load();
+
+    float energyAccum = 0.0f;
+
+    if (playing && !synth) {
+        std::lock_guard<std::mutex> lock(m_pcmMutex);
+        size_t totalFrames = m_pcmBuffer.size() / 2;
+        for (int i = 0; i < numFrames; ++i) {
+            float l = 0.0f, r = 0.0f;
+            if (framePos < totalFrames) {
+                l = static_cast<float>(m_pcmBuffer[framePos * 2])     / 32768.0f;
+                r = static_cast<float>(m_pcmBuffer[framePos * 2 + 1]) / 32768.0f;
+                framePos++;
+            } else {
+                m_playing.store(false);
+            }
+            energyAccum += std::fabs(l) + std::fabs(r);
+            outStereo[i * 2]     = clampS16(l * 0.85f);
+            outStereo[i * 2 + 1] = clampS16(r * 0.85f);
+        }
+        m_playedFrames.store(framePos);
+    } else if (playing && synth) {
+        float dur = m_synthDuration.load();
+        for (int i = 0; i < numFrames; ++i) {
+            double t = static_cast<double>(framePos) / static_cast<double>(kSampleRate);
+            float l = 0.0f, r = 0.0f;
+            if (t < dur) {
+                synthSample(t, l, r);
+                framePos++;
+            } else {
+                m_playing.store(false);
+            }
+            energyAccum += std::fabs(l) + std::fabs(r);
+            outStereo[i * 2]     = clampS16(l);
+            outStereo[i * 2 + 1] = clampS16(r);
+        }
+        m_playedFrames.store(framePos);
+    } else {
+        std::memset(outStereo, 0, static_cast<size_t>(numFrames) * 2 * sizeof(int16_t));
+    }
+
+    float avgEnergy = std::clamp(energyAccum / static_cast<float>(numFrames * 1.4f), 0.0f, 1.0f);
+    m_beatEnergy.store(avgEnergy);
+
+    // Mix UI & Saber SFX
+    std::lock_guard<std::mutex> lock(m_sfxMutex);
+    for (auto& slot : m_sfxSlots) {
+        if (!slot.active) continue;
+        for (int i = 0; i < numFrames && slot.active; ++i) {
+            float p = static_cast<float>(slot.frame) / static_cast<float>(std::max(1, slot.length));
+            float env = (1.0f - p) * (1.0f - p);
+            float s = 0.0f;
+            float t = static_cast<float>(slot.frame) / static_cast<float>(kSampleRate);
+
+            switch (slot.type) {
+                case SfxType::MenuMove:
+                    s = std::sin(kTwoPi * (620.0f + 220.0f * p) * t) * env * 0.22f;
+                    break;
+                case SfxType::MenuConfirm:
+                    s = (std::sin(kTwoPi * 520.0f * t) + 0.5f * std::sin(kTwoPi * 1040.0f * t)) * env * 0.26f;
+                    break;
+                case SfxType::SaberSlice: {
+                    float sweep = 1400.0f * std::exp(-p * 5.0f) + 280.0f;
+                    uint32_t h = static_cast<uint32_t>(slot.frame) * 747796405u + 2891336453u;
+                    float hiss = (static_cast<float>(h & 0xFFFF) / 32768.0f - 1.0f) * 0.25f;
+                    s = (std::sin(kTwoPi * sweep * t) * 0.75f + hiss) * env * 0.38f;
+                    break;
+                }
+                case SfxType::SaberMiss:
+                    s = std::sin(kTwoPi * (140.0f - 70.0f * p) * t) * env * 0.35f;
+                    break;
+                case SfxType::CalibrateTick:
+                    s = std::sin(kTwoPi * 880.0f * t) * env * 0.22f;
+                    break;
+                case SfxType::CalibrateDone:
+                    s = (std::sin(kTwoPi * 587.3f * t) + std::sin(kTwoPi * 880.0f * t) + std::sin(kTwoPi * 1174.6f * t)) * env * 0.20f;
+                    break;
+            }
+
+            float curL = static_cast<float>(outStereo[i * 2])     / 32768.0f + s;
+            float curR = static_cast<float>(outStereo[i * 2 + 1]) / 32768.0f + s;
+            outStereo[i * 2]     = clampS16(curL);
+            outStereo[i * 2 + 1] = clampS16(curR);
+
+            slot.frame++;
+            if (slot.frame >= slot.length) {
+                slot.active = false;
+            }
+        }
+    }
+}
+
+void AudioEngine::resampleTo48k(const std::vector<int16_t>& src, int srcRate, int srcChannels) {
+    std::lock_guard<std::mutex> lock(m_pcmMutex);
+    m_pcmBuffer.clear();
+    if (src.empty() || srcRate <= 0 || srcChannels <= 0) return;
+
+    size_t srcFrames = src.size() / static_cast<size_t>(srcChannels);
+    if (srcRate == kSampleRate && srcChannels == 2) {
+        m_pcmBuffer = src;
+        return;
+    }
+
+    double ratio = static_cast<double>(srcRate) / static_cast<double>(kSampleRate);
+    size_t dstFrames = static_cast<size_t>(static_cast<double>(srcFrames) / ratio);
+    m_pcmBuffer.resize(dstFrames * 2);
+
+    for (size_t i = 0; i < dstFrames; ++i) {
+        double srcIdx = static_cast<double>(i) * ratio;
+        size_t i0 = std::min(static_cast<size_t>(srcIdx), srcFrames - 1);
+        size_t i1 = std::min(i0 + 1, srcFrames - 1);
+        float frac = static_cast<float>(srcIdx - static_cast<double>(i0));
+
+        float l0 = src[i0 * srcChannels];
+        float l1 = src[i1 * srcChannels];
+        float r0 = (srcChannels >= 2) ? src[i0 * srcChannels + 1] : l0;
+        float r1 = (srcChannels >= 2) ? src[i1 * srcChannels + 1] : l1;
+
+        m_pcmBuffer[i * 2]     = static_cast<int16_t>(l0 + (l1 - l0) * frac);
+        m_pcmBuffer[i * 2 + 1] = static_cast<int16_t>(r0 + (r1 - r0) * frac);
+    }
+}
+
+bool AudioEngine::decodeOgg(const std::vector<uint8_t>& data) {
+    MemReader reader{data.data(), data.size(), 0};
+    ov_callbacks cb{};
+    cb.read_func  = ovReadMem;
+    cb.seek_func  = ovSeekMem;
+    cb.close_func = nullptr;
+    cb.tell_func  = ovTellMem;
+
+    OggVorbis_File vf{};
+    if (ov_open_callbacks(&reader, &vf, nullptr, 0, cb) != 0) return false;
+
+    vorbis_info* info = ov_info(&vf, -1);
+    int rate = info ? static_cast<int>(info->rate) : 44100;
+    int ch   = info ? info->channels : 2;
+
+    std::vector<int16_t> raw;
+    raw.reserve(static_cast<size_t>(rate * ch * 60));
+    char buf[8192];
+    int section = 0;
+    long n = 0;
+    while ((n = ov_read(&vf, buf, sizeof(buf), 0, 2, 1, &section)) > 0) {
+        size_t samples = static_cast<size_t>(n) / sizeof(int16_t);
+        const auto* s16 = reinterpret_cast<const int16_t*>(buf);
+        raw.insert(raw.end(), s16, s16 + samples);
+        // Cap at ~7 minutes stereo to keep memory safe
+        if (raw.size() > 48000ULL * 2 * 420) break;
+    }
+    ov_clear(&vf);
+    if (raw.empty()) return false;
+    resampleTo48k(raw, rate, ch);
+    return true;
+}
+
+bool AudioEngine::decodeOpus(const std::vector<uint8_t>& data) {
+    int err = 0;
+    OggOpusFile* of = op_open_memory(data.data(), data.size(), &err);
+    if (!of) return false;
+
+    std::vector<int16_t> raw;
+    raw.reserve(48000 * 2 * 60);
+    opus_int16 buf[5760 * 2];
+    int n = 0;
+    while ((n = op_read_stereo(of, buf, 5760 * 2)) > 0) {
+        raw.insert(raw.end(), buf, buf + n * 2);
+        if (raw.size() > 48000ULL * 2 * 420) break;
+    }
+    op_free(of);
+    if (raw.empty()) return false;
+    resampleTo48k(raw, 48000, 2);
+    return true;
+}
+
+bool AudioEngine::decodeMp3(const std::vector<uint8_t>& data) {
+    int err = 0;
+    mpg123_handle* mh = mpg123_new(nullptr, &err);
+    if (!mh) return false;
+
+    if (mpg123_open_feed(mh) != MPG123_OK) {
+        mpg123_delete(mh);
+        return false;
+    }
+
+    mpg123_feed(mh, data.data(), data.size());
+
+    long rate = 44100;
+    int ch = 2, enc = 0;
+    std::vector<int16_t> raw;
+    raw.reserve(44100 * 2 * 60);
+    unsigned char buf[16384];
+    size_t done = 0;
+
+    while (true) {
+        int res = mpg123_read(mh, buf, sizeof(buf), &done);
+        if (res == MPG123_NEW_FORMAT) {
+            mpg123_getformat(mh, &rate, &ch, &enc);
+            continue;
+        }
+        if (done > 0) {
+            const auto* s16 = reinterpret_cast<const int16_t*>(buf);
+            raw.insert(raw.end(), s16, s16 + done / sizeof(int16_t));
+            if (raw.size() > 48000ULL * 2 * 420) break;
+        }
+        if (res == MPG123_DONE || res == MPG123_NEED_MORE || res < 0) break;
+    }
+
+    mpg123_close(mh);
+    mpg123_delete(mh);
+    if (raw.empty()) return false;
+    resampleTo48k(raw, static_cast<int>(rate), ch);
+    return true;
+}
+
+bool AudioEngine::decodeWav(const std::vector<uint8_t>& data) {
+    if (data.size() < 44 || std::memcmp(data.data(), "RIFF", 4) != 0) return false;
+    uint16_t channels = 0, bits = 0;
+    uint32_t rate = 0;
+    std::memcpy(&channels, data.data() + 22, 2);
+    std::memcpy(&rate,     data.data() + 24, 4);
+    std::memcpy(&bits,     data.data() + 34, 2);
+    if (bits != 16 || channels == 0 || rate == 0) return false;
+
+    // Locate "data" chunk
+    size_t pos = 12;
+    while (pos + 8 <= data.size()) {
+        uint32_t chunkSize = 0;
+        std::memcpy(&chunkSize, data.data() + pos + 4, 4);
+        if (std::memcmp(data.data() + pos, "data", 4) == 0) {
+            pos += 8;
+            size_t avail = std::min(static_cast<size_t>(chunkSize), data.size() - pos);
+            std::vector<int16_t> raw(avail / 2);
+            std::memcpy(raw.data(), data.data() + pos, raw.size() * 2);
+            resampleTo48k(raw, static_cast<int>(rate), channels);
+            return !m_pcmBuffer.empty();
+        }
+        pos += 8 + chunkSize;
+    }
+    return false;
+}
+
+} // namespace ss

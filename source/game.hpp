@@ -1,0 +1,96 @@
+#pragma once
+
+#include "audio.hpp"
+#include "chart.hpp"
+#include "enchor_client.hpp"
+#include "input.hpp"
+#include "renderer.hpp"
+#include "types.hpp"
+
+#include <string>
+#include <vector>
+
+namespace ss {
+
+class Game {
+public:
+    Game();
+    ~Game();
+
+    bool init();
+    void shutdown();
+    bool tick(float dt); // Returns false when user chooses to exit
+
+private:
+    void refreshLocalSongs();
+    void startSelectedSong(bool requireCalibrationCheck);
+    void beginGameplayNow();
+
+    // Update handlers
+    void updateMainMenu(float dt);
+    void updateSongSelect(float dt);
+    void updateEnchorBrowser(float dt);
+    void updateCalibration(float dt);
+    void updateGameplay(float dt);
+    void updatePause(float dt);
+    void updateResults(float dt);
+    void updateSettings(float dt);
+    void updateEffects(float dt);
+
+    // Render handlers
+    void renderMainMenu();
+    void renderSongSelect();
+    void renderEnchorBrowser();
+    void renderCalibration();
+    void renderGameplay();
+    void renderPause();
+    void renderResults();
+    void renderSettings();
+    void renderTopStatusBar();
+
+    // Gameplay slash helpers
+    void checkSaberHits(const SaberPose& saber, SaberSide side, float songTime);
+    void spawnSliceVfx(const glm::vec3& pos, const glm::vec3& vel, const glm::vec3& color);
+    void addPopup(const std::string& text, const glm::vec3& color, int lane, int row);
+
+    Renderer     m_renderer;
+    InputManager m_input;
+    AudioEngine  m_audio;
+    EnchorClient m_enchor;
+
+    AppScreen        m_screen        = AppScreen::MainMenu;
+    AppScreen        m_calReturnTo   = AppScreen::MainMenu;
+    bool             m_pendingLaunch = false;
+    bool             m_shouldExit    = false;
+
+    float m_timeSec    = 0.0f;
+    float m_fpsSmooth  = 60.0f;
+
+    // Navigation cursors
+    int        m_menuIdx      = 0;
+    int        m_songIdx      = 0;
+    int        m_enchorIdx    = 0;
+    int        m_enchorPage   = 1;
+    int        m_pauseIdx     = 0;
+    int        m_settingsIdx  = 0;
+    Difficulty m_difficulty   = Difficulty::Hard;
+    bool       m_enchorLoaded = false;
+    std::string m_enchorQuery;
+
+    // Song library & active gameplay state
+    std::vector<SongEntry> m_localSongs;
+    SongEntry              m_activeSong;
+    Beatmap                m_activeMap;
+    GameplaySettings       m_settings;
+    ScoreState             m_score;
+
+    bool  m_calStarted   = false;
+    float m_calTickTimer = 0.0f;
+    bool  m_songFailed   = false;
+
+    std::vector<SlicedHalf>    m_halves;
+    std::vector<SparkParticle> m_sparks;
+    std::vector<FloatingPopup> m_popups;
+};
+
+} // namespace ss
