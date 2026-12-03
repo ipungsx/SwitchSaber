@@ -1,5 +1,9 @@
 # SwitchSaber
 
+Buy me a coffee, and support my next project, Thanks
+
+https://ko-fi.com/ipungsx | https://saweria.co/ipungsx
+
 <p align="center">
   <img src="assets/icon_hd.jpg" width="220" alt="SwitchSaber Icon" />
 </p>
