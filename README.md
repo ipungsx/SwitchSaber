@@ -10,6 +10,21 @@ Browse, preview, download, and manage community rhythm charts directly from **[e
 
 ---
 
+## Screenshots
+
+<p align="center">
+  <img src="assets/preview_menu.jpg" width="440" alt="SwitchSaber Main Menu on Nintendo Switch" />
+  <img src="assets/preview_saber.jpg" width="440" alt="SwitchSaber Saber Mode Gameplay at 60 FPS" />
+  <br />
+  <img src="assets/preview_hand_mode.jpg" width="440" alt="SwitchSaber Hand Mode (Beta) with Flux Tether" />
+</p>
+
+<p align="center">
+  <em>Captured on real Nintendo Switch hardware at 60 FPS — Main Menu, Saber Mode with Drum Side Flash Lights, and Hand Mode (Beta) with Flux Tether.</em>
+</p>
+
+---
+
 ## Features
 
 - **6 Seamless 3D Stage Themes (3 Dark + 3 Bright)** — Continuous world-distance scrolling across **Cyberpunk City**, **Midnight Sakura**, **Cosmic Nebula** (Dark) and **Alpine Mountains**, **Sunset Village**, **Emerald Valley** (Bright) with smooth transitions and theme-tuned high-contrast notes.
