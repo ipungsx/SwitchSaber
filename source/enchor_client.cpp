@@ -97,7 +97,7 @@ void applyStrictHttpsOptions(CURL* curl) {
     curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
     curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
 #endif
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/3.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/3.0.1");
 }
 
 bool fetchHttpRange(const std::string& url, uint64_t startByte, uint64_t endByte,

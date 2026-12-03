@@ -1350,8 +1350,8 @@ void Game::renderMainMenu() {
     m_renderer.drawTextCentered(485.0f, 70.0f, 7.6f, "SWITCH", glm::vec4(spec.leftColor, 1.0f), true);
     m_renderer.drawTextCentered(815.0f, 70.0f, 7.6f, "SABER",  glm::vec4(spec.rightColor, 1.0f), true);
     m_renderer.drawTextCentered(640.0f, 138.0f, 2.2f,
-                                L("3D RHYTHM SABER  //  ENCHOR.US READY  //  V3.0",
-                                  "GAME RITME 3D  //  DUKUNGAN ENCHOR.US  //  V3.0"),
+                                L("3D RHYTHM SABER  //  ENCHOR.US READY  //  V3.0.1",
+                                  "GAME RITME 3D  //  DUKUNGAN ENCHOR.US  //  V3.0.1"),
                                 glm::vec4(palette::White, 0.92f));
 
     m_renderer.drawNeonPanel(350.0f, 178.0f, 580.0f, 470.0f, spec.accentColor, 0.85f);
@@ -2020,7 +2020,7 @@ void Game::renderAbout() {
                                 L("ABOUT SWITCHSABER", "TENTANG SWITCHSABER"),
                                 glm::vec4(spec.leftColor, 1.0f), true);
 
-    m_renderer.drawText(160.0f, 162.0f, 2.3f, "SWITCHSABER V3.0.0  -  NINTENDO SWITCH 3D RHYTHM HOMEBREW",
+    m_renderer.drawText(160.0f, 162.0f, 2.3f, "SWITCHSABER V3.0.1  -  NINTENDO SWITCH 3D RHYTHM HOMEBREW",
                         glm::vec4(palette::ElectricYel, 1.0f), true);
     m_renderer.drawText(160.0f, 200.0f, 2.2f, L("AUTHOR & DEVELOPER:  IPUNGSX", "AUTHOR & PENGEMBANG:  IPUNGSX"),
                         glm::vec4(palette::NeonGreen, 1.0f));

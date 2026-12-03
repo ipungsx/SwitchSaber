@@ -20,7 +20,7 @@ INCLUDES	:=	include
 
 APP_TITLE	:=	SwitchSaber
 APP_AUTHOR	:=	ipungsx
-APP_VERSION	:=	3.0.0
+APP_VERSION	:=	3.0.1
 ICON		:=	icon.jpg
 
 #---------------------------------------------------------------------------------
