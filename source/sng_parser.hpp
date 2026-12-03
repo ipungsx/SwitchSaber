@@ -27,7 +27,6 @@ struct SngArchive {
     void unmaskBuffer(uint8_t* data, size_t len, size_t startOffsetInEntry = 0) const;
 
     bool findBestChartFile(std::string& outName) const;
-    bool findBestAudioFile(std::string& outName) const;
     bool findPreviewAudioFile(std::string& outName) const;
 
     // Returns ALL music stems (song, guitar, bass, vocals, drums, keys, etc.) excluding preview.*

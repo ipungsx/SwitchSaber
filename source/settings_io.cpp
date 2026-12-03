@@ -86,8 +86,9 @@ bool loadSettings(GameplaySettings& settings) {
 
 bool saveSettings(const GameplaySettings& settings) {
     std::string path = getSettingsFilePath();
+    std::string tmpPath = path + ".tmp";
     ensureParentDir(path);
-    FILE* f = std::fopen(path.c_str(), "w");
+    FILE* f = std::fopen(tmpPath.c_str(), "w");
     if (!f) return false;
 
     std::fprintf(f, "language=%d\n", static_cast<int>(settings.language));
@@ -104,7 +105,18 @@ bool saveSettings(const GameplaySettings& settings) {
     std::fprintf(f, "hapticFeedback=%d\n", settings.hapticFeedback ? 1 : 0);
     std::fprintf(f, "showFps=%d\n", settings.showFps ? 1 : 0);
 
-    std::fclose(f);
+    bool ok = (std::ferror(f) == 0);
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
+
+    std::remove(path.c_str());
+    if (std::rename(tmpPath.c_str(), path.c_str()) != 0) {
+        std::remove(tmpPath.c_str());
+        return false;
+    }
     return true;
 }
 

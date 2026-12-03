@@ -447,9 +447,63 @@ void Game::updateMainMenu(float dt) {
     }
 }
 
+bool Game::deleteSelectedLocalSong() {
+    if (m_localSongs.empty()) return false;
+    int idx = std::clamp(m_songIdx, 0, static_cast<int>(m_localSongs.size()) - 1);
+    const SongEntry song = m_localSongs[idx];
+
+    if (song.builtinIdx >= 0 || song.sngPath.empty()) return false;
+
+    // Defense-in-depth: only allow deleting .sng files inside the songs directory
+    const std::string prefix = m_enchor.getSongsDirectory() + "/";
+    if (song.sngPath.rfind(prefix, 0) != 0) return false;
+    if (song.sngPath.size() < 5 || song.sngPath.compare(song.sngPath.size() - 4, 4, ".sng") != 0) return false;
+    if (song.sngPath.find("..") != std::string::npos) return false;
+
+    bool removed = (std::remove(song.sngPath.c_str()) == 0);
+    std::string partPath = song.sngPath + ".part";
+    std::remove(partPath.c_str());
+
+    if (removed) {
+        m_enchor.markNotDownloaded(song.id);
+        refreshLocalSongs();
+        if (m_songIdx >= static_cast<int>(m_localSongs.size()) && !m_localSongs.empty()) {
+            m_songIdx = static_cast<int>(m_localSongs.size()) - 1;
+        }
+        ensureValidDifficultyForSelected();
+        m_songToastText  = std::string(L("DELETED: ", "DIHAPUS: ")) + truncateText(song.title, 28);
+        m_songToastTimer = 2.6f;
+        return true;
+    }
+
+    m_songToastText  = L("FAILED TO DELETE FILE.", "GAGAL MENGHAPUS FILE.");
+    m_songToastTimer = 2.6f;
+    return false;
+}
+
 void Game::updateSongSelect(float dt) {
-    (void)dt;
+    if (m_songToastTimer > 0.0f) {
+        m_songToastTimer = std::max(0.0f, m_songToastTimer - dt);
+    }
+
     int count = static_cast<int>(m_localSongs.size());
+
+    // Delete Confirmation Modal active
+    if (m_confirmDeleteSong) {
+        if (m_input.pressed(HidNpadButton_A)) {
+            m_confirmDeleteSong = false;
+            if (deleteSelectedLocalSong()) {
+                m_audio.playSfx(SfxType::CalibrateDone);
+            } else {
+                m_audio.playSfx(SfxType::SaberMiss);
+            }
+        } else if (m_input.pressed(HidNpadButton_B) || m_input.pressed(HidNpadButton_Minus)) {
+            m_confirmDeleteSong = false;
+            m_audio.playSfx(SfxType::MenuMove);
+        }
+        return;
+    }
+
     if (count > 0) {
         if (m_input.pressed(HidNpadButton_AnyUp)) {
             m_songIdx = (m_songIdx + count - 1) % count;
@@ -478,6 +532,19 @@ void Game::updateSongSelect(float dt) {
         m_audio.playSfx(SfxType::MenuMove);
     }
 
+    if ((m_input.pressed(HidNpadButton_Minus) || m_input.pressed(HidNpadButton_ZL)) && count > 0) {
+        const auto& selSong = m_localSongs[std::clamp(m_songIdx, 0, count - 1)];
+        if (selSong.builtinIdx < 0 && !selSong.sngPath.empty()) {
+            m_confirmDeleteSong = true;
+            m_audio.playSfx(SfxType::MenuMove);
+        } else {
+            m_songToastText  = L("BUILT-IN TRACKS CANNOT BE DELETED.", "LAGU BAWAAN TIDAK BISA DIHAPUS.");
+            m_songToastTimer = 2.2f;
+            m_audio.playSfx(SfxType::SaberMiss);
+        }
+        return;
+    }
+
     if (m_input.pressed(HidNpadButton_A) && count > 0) {
         m_audio.playSfx(SfxType::MenuConfirm);
         startSelectedSong(true);
@@ -488,6 +555,7 @@ void Game::updateSongSelect(float dt) {
         m_calStarted    = false;
         m_screen        = AppScreen::Calibration;
     } else if (m_input.pressed(HidNpadButton_B)) {
+        m_confirmDeleteSong = false;
         m_audio.playSfx(SfxType::MenuMove);
         m_screen = AppScreen::MainMenu;
     }
@@ -1406,26 +1474,70 @@ void Game::renderSongSelect() {
         // Play Mode Card (Saber Mode vs Hand Mode BETA)
         bool isHand = (m_settings.playStyle == PlayStyle::HandModeBeta);
         glm::vec3 pmCol = isHand ? palette::FluxViolet : spec.leftColor;
-        m_renderer.drawNeonPanel(870.0f, 418.0f, 330.0f, 88.0f, pmCol, 0.90f);
-        m_renderer.drawText(886.0f, 430.0f, 1.7f, L("PLAY MODE [Y TO SWITCH]:", "MODE MAIN [Y GANTI]:"),
+        m_renderer.drawNeonPanel(870.0f, 408.0f, 330.0f, 82.0f, pmCol, 0.90f);
+        m_renderer.drawText(886.0f, 418.0f, 1.65f, L("PLAY MODE [Y TO SWITCH]:", "MODE MAIN [Y GANTI]:"),
                             glm::vec4(0.82f, 0.87f, 0.96f, 0.92f));
-        m_renderer.drawText(886.0f, 456.0f, 2.2f, playStyleLabel(m_settings.playStyle),
+        m_renderer.drawText(886.0f, 442.0f, 2.15f, playStyleLabel(m_settings.playStyle),
                             glm::vec4(isHand ? palette::ElectricYel : spec.leftColor, 1.0f), true);
-        m_renderer.drawText(886.0f, 484.0f, 1.45f,
+        m_renderer.drawText(886.0f, 469.0f, 1.4f,
                             isHand ? L("PUNCH + FLUX TETHER + JOLT 2X", "TINJU + TETHER FLUX + JOLT 2X")
                                    : L("CLASSIC DUAL LIGHTSABERS",      "DUA LIGHTSABER KLASIK"),
                             glm::vec4(palette::White, 0.85f));
 
-        m_renderer.drawNeonPanel(870.0f, 550.0f, 330.0f, 62.0f, palette::NeonGreen, 0.92f);
-        m_renderer.drawTextCentered(1035.0f, 571.0f, 2.5f, L("PRESS A TO PLAY", "TEKAN A UNTUK MAIN"),
+        // Show Delete Local Song action for downloaded Enchor.us tracks
+        if (s.builtinIdx < 0 && !s.sngPath.empty()) {
+            m_renderer.drawNeonPanel(870.0f, 502.0f, 330.0f, 40.0f, palette::Magenta, 0.88f);
+            m_renderer.drawTextCentered(1035.0f, 515.0f, 1.85f,
+                                        L("[- / ZL] DELETE LOCAL SONG", "[- / ZL] HAPUS LAGU LOKAL"),
+                                        glm::vec4(palette::Magenta, 1.0f), true);
+        }
+
+        m_renderer.drawNeonPanel(870.0f, 556.0f, 330.0f, 58.0f, palette::NeonGreen, 0.92f);
+        m_renderer.drawTextCentered(1035.0f, 575.0f, 2.5f, L("PRESS A TO PLAY", "TEKAN A UNTUK MAIN"),
                                     glm::vec4(palette::White, 1.0f), true);
     }
 
+    if (m_songToastTimer > 0.0f && !m_songToastText.empty()) {
+        float alpha = std::min(1.0f, m_songToastTimer * 1.5f);
+        m_renderer.drawNeonPanel(340.0f, 608.0f, 600.0f, 44.0f, palette::ElectricYel, 0.94f * alpha);
+        m_renderer.drawTextCentered(640.0f, 623.0f, 1.95f, m_songToastText, glm::vec4(palette::White, alpha), true);
+    }
+
     m_renderer.drawRect(0.0f, 668.0f, 1280.0f, 52.0f, glm::vec4(0.03f, 0.035f, 0.08f, 0.88f));
-    m_renderer.drawTextCentered(640.0f, 686.0f, 1.95f,
-                                L("[A] PLAY   [L/R] LEVEL   [Y] SABER/HAND(BETA)   [X] CALIBRATE   [B] BACK",
-                                  "[A] MAIN   [L/R] LEVEL   [Y] SABER/TANGAN(BETA)   [X] KALIBRASI   [B] KEMBALI"),
+    m_renderer.drawTextCentered(640.0f, 686.0f, 1.85f,
+                                L("[A] PLAY  [L/R] LEVEL  [Y] MODE  [-] DELETE  [X] CALIBRATE  [B] BACK",
+                                  "[A] MAIN  [L/R] LEVEL  [Y] MODE  [-] HAPUS  [X] KALIBRASI  [B] KEMBALI"),
                                 glm::vec4(spec.leftColor, 0.95f));
+
+    // Delete Confirmation Modal
+    if (m_confirmDeleteSong && !m_localSongs.empty()) {
+        const auto& s = m_localSongs[std::clamp(m_songIdx, 0, static_cast<int>(m_localSongs.size()) - 1)];
+        m_renderer.drawRect(0.0f, 0.0f, 1280.0f, 720.0f, glm::vec4(0.01f, 0.015f, 0.04f, 0.78f));
+        m_renderer.drawNeonPanel(285.0f, 200.0f, 710.0f, 300.0f, palette::Magenta, 0.96f);
+
+        m_renderer.drawTextCentered(640.0f, 232.0f, 3.2f,
+                                    L("DELETE DOWNLOADED SONG?", "HAPUS LAGU LOKAL?"),
+                                    glm::vec4(palette::Magenta, 1.0f), true);
+
+        m_renderer.drawTextCentered(640.0f, 294.0f, 2.4f, truncateText(s.title, 30),
+                                    glm::vec4(palette::White, 1.0f), true);
+        m_renderer.drawTextCentered(640.0f, 330.0f, 1.9f, truncateText(s.artist + " - " + s.author, 40),
+                                    glm::vec4(spec.leftColor, 0.95f));
+
+        m_renderer.drawTextCentered(640.0f, 372.0f, 1.8f,
+                                    L("THIS WILL PERMANENTLY REMOVE THE .SNG FILE FROM SD CARD.",
+                                      "FILE .SNG AKAN DIHAPUS PERMANEN DARI MICROSD."),
+                                    glm::vec4(palette::ElectricYel, 0.95f));
+
+        m_renderer.drawNeonPanel(345.0f, 422.0f, 265.0f, 52.0f, palette::Magenta, 0.94f);
+        m_renderer.drawTextCentered(477.5f, 440.0f, 2.2f, L("[A] DELETE", "[A] HAPUS"),
+                                    glm::vec4(palette::White, 1.0f), true);
+
+        m_renderer.drawNeonPanel(670.0f, 422.0f, 265.0f, 52.0f, spec.leftColor, 0.94f);
+        m_renderer.drawTextCentered(802.5f, 440.0f, 2.2f, L("[B] CANCEL", "[B] BATAL"),
+                                    glm::vec4(palette::White, 1.0f), true);
+    }
+
     m_renderer.endUI();
 }
 

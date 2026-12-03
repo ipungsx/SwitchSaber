@@ -79,7 +79,7 @@ bool readVarLen(const uint8_t* data, size_t len, size_t& pos, uint32_t& outVal) 
     return true;
 }
 
-// Beat Saber-inspired multi-angle ergonomic choreographer:
+// Multi-angle ergonomic rhythm saber choreographer:
 // Generates varied forehand/backhand flows, X-crossovers, inward/outward claps,
 // diagonal arcs, vertical double-stacks, wide bars, and occasional dodge mines.
 void choreographNotes(const std::vector<std::pair<float, int>>& rawTimedNotes, Difficulty diff, Beatmap& outMap) {
@@ -133,7 +133,7 @@ void choreographNotes(const std::vector<std::pair<float, int>>& rawTimedNotes, D
         if (frets.size() >= 2 && (t - lastLeftTime) >= minSpacing && (t - lastRightTime) >= minSpacing) {
             uint32_t motif = phrase % 6;
             if (motif == 0) {
-                // Classic Beat Saber heavy downward slam
+                // Heavy dual downward slam
                 pushNote(t, 0, 0, SaberSide::Left,  CutDirection::Down, BlockShape::WideBar);
                 pushNote(t, 3, 0, SaberSide::Right, CutDirection::Down, BlockShape::WideBar);
                 leftWasDown = rightWasDown = true;
@@ -147,7 +147,7 @@ void choreographNotes(const std::vector<std::pair<float, int>>& rawTimedNotes, D
                 pushNote(t, 1, 1, SaberSide::Left,  CutDirection::Right, BlockShape::Cube);
                 pushNote(t, 2, 1, SaberSide::Right, CutDirection::Left,  BlockShape::Cube);
             } else if (motif == 3 && diff >= Difficulty::Hard) {
-                // Beat Saber X-crossover (Left reaches right-inner, Right reaches left-inner)
+                // X-crossover (Left reaches right-inner, Right reaches left-inner)
                 pushNote(t, 2, 0, SaberSide::Left,  CutDirection::DownRight, BlockShape::Diamond);
                 pushNote(t, 1, 2, SaberSide::Right, CutDirection::UpLeft,    BlockShape::Diamond);
                 leftWasDown = true; rightWasDown = false;
@@ -166,7 +166,7 @@ void choreographNotes(const std::vector<std::pair<float, int>>& rawTimedNotes, D
             continue;
         }
 
-        // Single note with rich Beat Saber directional flow
+        // Single note with rich multi-angle directional flow
         int fret = frets[0] % 5;
         SaberSide side = (fret <= 1) ? SaberSide::Left
                        : (fret >= 3) ? SaberSide::Right
@@ -336,7 +336,7 @@ Beatmap generateBuiltinBeatmap(int builtinIdx, Difficulty diff) {
         map.notes.push_back(n);
     };
 
-    // Rich Beat Saber choreography tailored to Easy / Medium / Hard / Expert
+    // Rich multi-angle rhythm choreography tailored to Easy / Medium / Hard / Expert
     for (int b = 0; b < totalBeats; ++b) {
         int bar     = b / 4;
         int step    = b % 4;
@@ -364,7 +364,7 @@ Beatmap generateBuiltinBeatmap(int builtinIdx, Difficulty diff) {
                         BlockShape::Cube);
             }
         } else if (section == 1) {
-            // Beat Saber X-Crossovers, Center Claps, and Wing Flares
+            // X-Crossovers, Center Claps, and Wing Flares
             if (step == 0) {
                 addNote(static_cast<float>(b), 0, 0, SaberSide::Left,  CutDirection::DownLeft,  BlockShape::WideBar);
                 addNote(static_cast<float>(b), 3, 0, SaberSide::Right, CutDirection::DownRight, BlockShape::WideBar);
@@ -470,14 +470,15 @@ uint8_t detectMidiDifficultyMask(const std::vector<uint8_t>& midiBytes) {
     if (midiBytes.size() < 14 || std::memcmp(midiBytes.data(), "MThd", 4) != 0) return kDiffExpert;
     uint32_t headerLen = readBE32(midiBytes.data() + 4);
     uint16_t numTracks = readBE16(midiBytes.data() + 10);
-    size_t pos = 8 + headerLen;
+    size_t pos = 8 + static_cast<size_t>(headerLen);
+    if (pos > midiBytes.size()) return kDiffExpert;
     uint8_t mask = 0;
 
     for (uint16_t trk = 0; trk < numTracks && pos + 8 <= midiBytes.size(); ++trk) {
         if (std::memcmp(midiBytes.data() + pos, "MTrk", 4) != 0) break;
         uint32_t trkLen = readBE32(midiBytes.data() + pos + 4);
         pos += 8;
-        size_t trkEnd = std::min(pos + trkLen, midiBytes.size());
+        size_t trkEnd = pos + std::min(static_cast<size_t>(trkLen), midiBytes.size() - pos);
         std::string trackName;
         uint8_t runningStatus = 0;
 
@@ -657,7 +658,8 @@ bool parseMidiToBeatmap(const std::vector<uint8_t>& midiBytes, Difficulty diff, 
     uint16_t division  = readBE16(midiBytes.data() + 12);
     if (division == 0 || (division & 0x8000)) return false;
 
-    size_t pos = 8 + headerLen;
+    size_t pos = 8 + static_cast<size_t>(headerLen);
+    if (pos > midiBytes.size()) return false;
     std::vector<TempoEvent> tempos;
     std::vector<RawNoteEvent> expertNotes, hardNotes, mediumNotes, easyNotes;
 
@@ -665,7 +667,7 @@ bool parseMidiToBeatmap(const std::vector<uint8_t>& midiBytes, Difficulty diff, 
         if (std::memcmp(midiBytes.data() + pos, "MTrk", 4) != 0) break;
         uint32_t trkLen = readBE32(midiBytes.data() + pos + 4);
         pos += 8;
-        size_t trkEnd = std::min(pos + trkLen, midiBytes.size());
+        size_t trkEnd = pos + std::min(static_cast<size_t>(trkLen), midiBytes.size() - pos);
 
         std::string trackName;
         uint64_t absTick = 0;
@@ -784,14 +786,21 @@ bool loadBeatmapFromSng(const std::string& sngPath, Difficulty diff, Beatmap& ou
     }
     if (!parsed) return false;
 
-    // Extract ALL audio stems (song, vocals, guitar, bass, drums, keys, etc.) so nothing is missing
+    // Extract ALL audio stems (song, vocals, guitar, bass, drums, keys, etc.) within a 96 MB combined RAM budget
     outStems.clear();
+    constexpr size_t kMaxTotalStemBytes = 96ULL * 1024ULL * 1024ULL;
+    size_t totalStemBytes = 0;
     auto stemFiles = archive.findAllAudioStems();
     for (const auto& stemName : stemFiles) {
+        const SngFileEntry* entry = archive.findEntry(stemName);
+        if (!entry || entry->contentsLen == 0) continue;
+        if (entry->contentsLen > kMaxTotalStemBytes - totalStemBytes) continue;
+
         AudioStemData stem;
         if (archive.extractFile(stemName, stem.bytes) && !stem.bytes.empty()) {
             size_t dot = stemName.rfind('.');
             if (dot != std::string::npos) {
+                totalStemBytes += stem.bytes.size();
                 stem.ext = stemName.substr(dot + 1);
                 outStems.push_back(std::move(stem));
             }

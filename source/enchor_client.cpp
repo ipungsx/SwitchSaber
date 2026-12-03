@@ -13,30 +13,73 @@ namespace ss {
 
 namespace {
 
-size_t curlWriteString(void* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* str = static_cast<std::string*>(userdata);
-    str->append(static_cast<const char*>(ptr), size * nmemb);
-    return size * nmemb;
+constexpr size_t    kMaxSearchResponseBytes = 2ULL * 1024ULL * 1024ULL;
+constexpr size_t    kMaxRangeResponseBytes  = 1ULL * 1024ULL * 1024ULL;
+constexpr curl_off_t kMaxSngDownloadBytes   = 128LL * 1024LL * 1024LL;
+
+bool isValidHexMd5(const std::string& s) {
+    if (s.size() != 32) return false;
+    for (unsigned char c : s) {
+        if (!std::isxdigit(c)) return false;
+    }
+    return true;
 }
 
-size_t curlWriteBytes(void* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* vec = static_cast<std::vector<uint8_t>*>(userdata);
+struct BoundedStringCtx {
+    std::string* out = nullptr;
+    size_t       maxBytes = kMaxSearchResponseBytes;
+};
+
+size_t curlWriteStringBounded(void* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* ctx = static_cast<BoundedStringCtx*>(userdata);
+    if (!ctx || !ctx->out || size == 0 || nmemb > (SIZE_MAX / size)) return 0;
+    size_t n = size * nmemb;
+    if (ctx->out->size() + n > ctx->maxBytes) return 0; // Abort oversized response
+    ctx->out->append(static_cast<const char*>(ptr), n);
+    return n;
+}
+
+struct BoundedBytesCtx {
+    std::vector<uint8_t>* out = nullptr;
+    size_t                maxBytes = kMaxRangeResponseBytes;
+};
+
+size_t curlWriteBytesBounded(void* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* ctx = static_cast<BoundedBytesCtx*>(userdata);
+    if (!ctx || !ctx->out || size == 0 || nmemb > (SIZE_MAX / size)) return 0;
+    size_t n = size * nmemb;
+    if (ctx->out->size() + n > ctx->maxBytes) return 0; // Abort oversized range response
     const auto* p = static_cast<const uint8_t*>(ptr);
-    vec->insert(vec->end(), p, p + size * nmemb);
-    return size * nmemb;
+    ctx->out->insert(ctx->out->end(), p, p + n);
+    return n;
 }
 
-size_t curlWriteFile(void* ptr, size_t size, size_t nmemb, void* userdata) {
-    auto* f = static_cast<FILE*>(userdata);
-    return std::fwrite(ptr, size, nmemb, f);
+struct BoundedFileCtx {
+    FILE*  file = nullptr;
+    size_t written = 0;
+    size_t maxBytes = static_cast<size_t>(kMaxSngDownloadBytes);
+};
+
+size_t curlWriteFileBounded(void* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* ctx = static_cast<BoundedFileCtx*>(userdata);
+    if (!ctx || !ctx->file || size == 0 || nmemb > (SIZE_MAX / size)) return 0;
+    size_t n = size * nmemb;
+    if (ctx->written + n > ctx->maxBytes) return 0; // Abort oversized download
+    size_t w = std::fwrite(ptr, 1, n, ctx->file);
+    ctx->written += w;
+    return w;
 }
 
 struct ProgressCtx {
     std::atomic<float>* progress = nullptr;
+    std::atomic<bool>*  cancel   = nullptr;
 };
 
 int curlProgressCb(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
     auto* ctx = static_cast<ProgressCtx*>(clientp);
+    if (ctx && ctx->cancel && ctx->cancel->load()) {
+        return 1; // Immediately abort libcurl transfer on shutdown
+    }
     if (ctx && ctx->progress && dltotal > 0) {
         float ratio = static_cast<float>(dlnow) / static_cast<float>(dltotal);
         ctx->progress->store(std::clamp(ratio, 0.0f, 1.0f));
@@ -44,8 +87,23 @@ int curlProgressCb(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off
     return 0;
 }
 
-bool fetchHttpRange(const std::string& url, uint64_t startByte, uint64_t endByte, std::vector<uint8_t>& outBytes) {
+void applyStrictHttpsOptions(CURL* curl) {
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 3L);
+#if LIBCURL_VERSION_NUM >= 0x075500
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, "https");
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS_STR, "https");
+#else
+    curl_easy_setopt(curl, CURLOPT_PROTOCOLS, CURLPROTO_HTTPS);
+    curl_easy_setopt(curl, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTPS);
+#endif
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/3.0");
+}
+
+bool fetchHttpRange(const std::string& url, uint64_t startByte, uint64_t endByte,
+                    std::vector<uint8_t>& outBytes, std::atomic<bool>* cancelFlag) {
     outBytes.clear();
+    if (cancelFlag && cancelFlag->load()) return false;
     CURL* curl = curl_easy_init();
     if (!curl) return false;
 
@@ -54,12 +112,17 @@ bool fetchHttpRange(const std::string& url, uint64_t startByte, uint64_t endByte
                   static_cast<unsigned long long>(startByte),
                   static_cast<unsigned long long>(endByte));
 
+    BoundedBytesCtx bctx{&outBytes, kMaxRangeResponseBytes};
+    ProgressCtx pctx{nullptr, cancelFlag};
+
     curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
     curl_easy_setopt(curl, CURLOPT_RANGE, rangeStr);
-    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteBytes);
-    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBytes);
-    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/3.0");
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteBytesBounded);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &bctx);
+    curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlProgressCb);
+    curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &pctx);
+    curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
+    applyStrictHttpsOptions(curl);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
 
@@ -75,10 +138,10 @@ void mkdirRecursive(const std::string& dir) {
     for (size_t i = 0; i < dir.size(); ++i) {
         cur.push_back(dir[i]);
         if (dir[i] == '/' && cur.size() > 1 && cur.back() == '/') {
-            mkdir(cur.c_str(), 0777);
+            mkdir(cur.c_str(), 0755);
         }
     }
-    mkdir(dir.c_str(), 0777);
+    mkdir(dir.c_str(), 0755);
 }
 
 uint8_t parseEnchorDifficultyMask(json_t* item) {
@@ -115,15 +178,11 @@ EnchorClient::EnchorClient() {
 }
 
 EnchorClient::~EnchorClient() {
+    m_cancel.store(true);
     if (m_worker.joinable()) {
         m_worker.join();
     }
     curl_global_cleanup();
-}
-
-void EnchorClient::setSongsDirectory(const std::string& dir) {
-    m_songsDir = dir;
-    ensureSongsDirectory();
 }
 
 void EnchorClient::ensureSongsDirectory() {
@@ -133,6 +192,13 @@ void EnchorClient::ensureSongsDirectory() {
 bool EnchorClient::fileExists(const std::string& path) const {
     struct stat st{};
     return stat(path.c_str(), &st) == 0 && st.st_size > 64;
+}
+
+void EnchorClient::markNotDownloaded(const std::string& md5) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    for (auto& r : m_results) {
+        if (r.md5 == md5) r.downloaded = false;
+    }
 }
 
 std::string EnchorClient::getStatusMessage() const {
@@ -162,7 +228,7 @@ bool EnchorClient::consumePreviewReady(std::vector<AudioStemData>& outStems, std
 }
 
 void EnchorClient::searchAsync(const std::string& query, int page) {
-    if (m_busy.load()) return;
+    if (m_busy.load() || m_cancel.load()) return;
     if (m_worker.joinable()) m_worker.join();
 
     page = std::max(1, page);
@@ -190,17 +256,22 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
 
             struct curl_slist* headers = nullptr;
             headers = curl_slist_append(headers, "Content-Type: application/json");
-            headers = curl_slist_append(headers, "User-Agent: SwitchSaber/3.0");
+
+            BoundedStringCtx sctx{&responseBody, kMaxSearchResponseBytes};
+            ProgressCtx pctx{nullptr, &m_cancel};
 
             curl_easy_setopt(curl, CURLOPT_URL, "https://api.enchor.us/search");
             curl_easy_setopt(curl, CURLOPT_POST, 1L);
             curl_easy_setopt(curl, CURLOPT_POSTFIELDS, reqStr ? reqStr : "{}");
             curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
-            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteString);
-            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &responseBody);
+            curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteStringBounded);
+            curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sctx);
+            curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlProgressCb);
+            curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &pctx);
+            curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
             curl_easy_setopt(curl, CURLOPT_TIMEOUT, 12L);
             curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
-            curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+            applyStrictHttpsOptions(curl);
 
             CURLcode res = curl_easy_perform(curl);
             long httpCode = 0;
@@ -212,7 +283,7 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
             curl_easy_cleanup(curl);
         }
 
-        if (!ok) {
+        if (!ok || m_cancel.load()) {
             std::lock_guard<std::mutex> lock(m_mutex);
             m_status = "Connection failed. Check Switch Wi-Fi and try again.";
             m_busy.store(false);
@@ -259,10 +330,10 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
                     info.genre             = getStr("genre", "Rhythm");
                     info.md5               = getStr("md5", "");
                     info.lengthMs          = getInt("song_length", 0);
-                    info.previewStartMs    = getInt("preview_start_time", 0);
                     info.availableDiffMask = parseEnchorDifficultyMask(item);
 
-                    if (!info.md5.empty()) {
+                    // Strictly validate 32-char hex MD5 to prevent path traversal or URL injection
+                    if (isValidHexMd5(info.md5)) {
                         std::string localPath = m_songsDir + "/" + info.md5 + ".sng";
                         info.downloaded = fileExists(localPath);
                         parsed.push_back(std::move(info));
@@ -291,7 +362,7 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
 }
 
 void EnchorClient::previewAsync(const EnchorSongInfo& song) {
-    if (m_busy.load() || song.md5.empty()) return;
+    if (m_busy.load() || m_cancel.load() || !isValidHexMd5(song.md5)) return;
     if (m_worker.joinable()) m_worker.join();
 
     m_busy.store(true);
@@ -308,8 +379,8 @@ void EnchorClient::previewAsync(const EnchorSongInfo& song) {
         std::vector<AudioStemData> fetchedStems;
         std::vector<uint8_t> headerBytes;
 
-        // Step 1: Fetch only the first 24 KB of the .sng archive via HTTP Range to read FileIndex!
-        if (fetchHttpRange(url, 0, 24575, headerBytes)) {
+        // Step 1: Fetch only the first 24 KB of the .sng archive via HTTP Range to read FileIndex
+        if (fetchHttpRange(url, 0, 24575, headerBytes, &m_cancel)) {
             SngArchive arc;
             if (arc.parseHeaderAndIndexFromMemory(headerBytes.data(), headerBytes.size())) {
                 // Option A: Dedicated preview.* file inside .sng
@@ -319,7 +390,7 @@ void EnchorClient::previewAsync(const EnchorSongInfo& song) {
                     if (e && e->contentsLen > 0) {
                         uint64_t fetchLen = std::min<uint64_t>(e->contentsLen, 768ULL * 1024ULL);
                         AudioStemData st;
-                        if (fetchHttpRange(url, e->contentsIndex, e->contentsIndex + fetchLen - 1, st.bytes)) {
+                        if (fetchHttpRange(url, e->contentsIndex, e->contentsIndex + fetchLen - 1, st.bytes, &m_cancel)) {
                             arc.unmaskBuffer(st.bytes.data(), st.bytes.size(), 0);
                             size_t dot = prevName.rfind('.');
                             st.ext = (dot != std::string::npos) ? prevName.substr(dot + 1) : "opus";
@@ -328,10 +399,9 @@ void EnchorClient::previewAsync(const EnchorSongInfo& song) {
                     }
                 }
 
-                // Option B: Stream first ~260 KB (~18s!) of up to 4 main stems (song, vocals, guitar, drums)
-                if (fetchedStems.empty()) {
+                // Option B: Stream first ~260 KB (~18s) of up to 5 core stems (song, vocals, guitar, drums, bass)
+                if (fetchedStems.empty() && !m_cancel.load()) {
                     auto allStems = arc.findAllAudioStems();
-                    // Prioritize vocals + song + guitar + drums so preview sounds rich & full!
                     std::vector<std::string> picked;
                     static const char* kPref[] = {"song", "vocals", "guitar", "drums", "bass", "rhythm", "keys"};
                     for (const char* pref : kPref) {
@@ -347,11 +417,12 @@ void EnchorClient::previewAsync(const EnchorSongInfo& song) {
                     if (picked.empty() && !allStems.empty()) picked.push_back(allStems.front());
 
                     for (const auto& name : picked) {
+                        if (m_cancel.load()) break;
                         const SngFileEntry* e = arc.findEntry(name);
                         if (!e || e->contentsLen == 0) continue;
                         uint64_t fetchLen = std::min<uint64_t>(e->contentsLen, 260ULL * 1024ULL);
                         AudioStemData st;
-                        if (fetchHttpRange(url, e->contentsIndex, e->contentsIndex + fetchLen - 1, st.bytes)) {
+                        if (fetchHttpRange(url, e->contentsIndex, e->contentsIndex + fetchLen - 1, st.bytes, &m_cancel)) {
                             arc.unmaskBuffer(st.bytes.data(), st.bytes.size(), 0);
                             size_t dot = name.rfind('.');
                             st.ext = (dot != std::string::npos) ? name.substr(dot + 1) : "opus";
@@ -364,7 +435,7 @@ void EnchorClient::previewAsync(const EnchorSongInfo& song) {
 
         {
             std::lock_guard<std::mutex> lock(m_mutex);
-            if (!fetchedStems.empty()) {
+            if (!fetchedStems.empty() && !m_cancel.load()) {
                 m_previewStems    = std::move(fetchedStems);
                 m_previewSongName = song.name;
                 m_status          = "Playing preview: \"" + song.name + "\" ([X] to Stop)";
@@ -379,7 +450,7 @@ void EnchorClient::previewAsync(const EnchorSongInfo& song) {
 }
 
 void EnchorClient::downloadAsync(const EnchorSongInfo& song) {
-    if (m_busy.load() || song.md5.empty()) return;
+    if (m_busy.load() || m_cancel.load() || !isValidHexMd5(song.md5)) return;
     if (m_worker.joinable()) m_worker.join();
 
     m_busy.store(true);
@@ -402,25 +473,26 @@ void EnchorClient::downloadAsync(const EnchorSongInfo& song) {
         if (f) {
             CURL* curl = curl_easy_init();
             if (curl) {
-                ProgressCtx pctx{&m_progress};
+                BoundedFileCtx fctx{f, 0, static_cast<size_t>(kMaxSngDownloadBytes)};
+                ProgressCtx pctx{&m_progress, &m_cancel};
                 curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
-                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteFile);
-                curl_easy_setopt(curl, CURLOPT_WRITEDATA, f);
+                curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteFileBounded);
+                curl_easy_setopt(curl, CURLOPT_WRITEDATA, &fctx);
+                curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, kMaxSngDownloadBytes);
                 curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, curlProgressCb);
                 curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &pctx);
                 curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
-                curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-                curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/3.0");
+                applyStrictHttpsOptions(curl);
                 curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
                 curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
 
                 CURLcode res = curl_easy_perform(curl);
                 long httpCode = 0;
                 curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-                ok = (res == CURLE_OK && httpCode >= 200 && httpCode < 300);
+                ok = (res == CURLE_OK && httpCode >= 200 && httpCode < 300 && !m_cancel.load());
                 curl_easy_cleanup(curl);
             }
-            std::fclose(f);
+            if (std::fclose(f) != 0) ok = false;
         }
 
         if (ok) {

@@ -216,6 +216,7 @@ bool SngArchive::extractFile(const std::string& filename, std::vector<uint8_t>& 
     const SngFileEntry* found = findEntry(filename);
     if (!found) return false;
     if (found->contentsLen > 64ULL * 1024ULL * 1024ULL) return false;
+    if (found->contentsIndex > static_cast<uint64_t>(0x7FFFFFFFFFFFFFFFULL)) return false;
 
     FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) return false;
@@ -281,15 +282,6 @@ std::vector<std::string> SngArchive::findAllAudioStems() const {
         }
     }
     return stems;
-}
-
-bool SngArchive::findBestAudioFile(std::string& outName) const {
-    auto all = findAllAudioStems();
-    if (!all.empty()) {
-        outName = all.front();
-        return true;
-    }
-    return false;
 }
 
 } // namespace ss

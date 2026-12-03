@@ -34,6 +34,7 @@ private:
     void beginGameplayNow();
     void adaptChartForHandMode();
     void stopEnchorPreview();
+    bool deleteSelectedLocalSong();
 
     // Update handlers
     void updateAppletWarning(float dt);
@@ -89,15 +90,18 @@ private:
     float m_drumFlashVis = 0.0f;
 
     // Navigation cursors
-    int         m_menuIdx      = 0;
-    int         m_songIdx      = 0;
-    int         m_enchorIdx    = 0;
-    int         m_enchorPage   = 1;
-    int         m_themeIdx     = 0;
-    int         m_pauseIdx     = 0;
-    int         m_settingsIdx  = 0;
-    Difficulty  m_difficulty   = Difficulty::Hard;
-    bool        m_enchorLoaded = false;
+    int         m_menuIdx           = 0;
+    int         m_songIdx           = 0;
+    int         m_enchorIdx         = 0;
+    int         m_enchorPage        = 1;
+    int         m_themeIdx          = 0;
+    int         m_pauseIdx          = 0;
+    int         m_settingsIdx       = 0;
+    Difficulty  m_difficulty        = Difficulty::Hard;
+    bool        m_enchorLoaded      = false;
+    bool        m_confirmDeleteSong = false;
+    float       m_songToastTimer    = 0.0f;
+    std::string m_songToastText;
     std::string m_enchorQuery;
     std::string m_previewingMd5;
     std::string m_previewingName;

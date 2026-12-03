@@ -158,6 +158,8 @@ bool AudioEngine::startExternalAudioStems(const std::vector<AudioStemData>& stem
             m_pcmBuffer[i] = clampS16(v);
         }
     }
+    mixFloat.clear();
+    mixFloat.shrink_to_fit();
 
     m_useSynth.store(false);
     m_playedFrames.store(0);
@@ -213,6 +215,8 @@ bool AudioEngine::startPreviewStems(const std::vector<AudioStemData>& stems) {
             m_pcmBuffer[f * 2 + 1] = clampS16(mixFloat[f * 2 + 1] * gain * env);
         }
     }
+    mixFloat.clear();
+    mixFloat.shrink_to_fit();
 
     m_useSynth.store(false);
     m_playedFrames.store(0);
@@ -535,9 +539,10 @@ void AudioEngine::mixAudio(int16_t* outStereo, int numFrames) {
 void AudioEngine::resampleTo48k(const std::vector<int16_t>& src, int srcRate, int srcChannels,
                                 std::vector<int16_t>& dstStereo48k) {
     dstStereo48k.clear();
-    if (src.empty() || srcRate <= 0 || srcChannels <= 0) return;
+    if (src.empty() || srcRate < 8000 || srcRate > 192000 || srcChannels < 1 || srcChannels > 8) return;
 
     size_t srcFrames = src.size() / static_cast<size_t>(srcChannels);
+    if (srcFrames == 0) return;
     if (srcRate == kSampleRate && srcChannels == 2) {
         dstStereo48k = src;
         return;
@@ -545,6 +550,8 @@ void AudioEngine::resampleTo48k(const std::vector<int16_t>& src, int srcRate, in
 
     double ratio = static_cast<double>(srcRate) / static_cast<double>(kSampleRate);
     size_t dstFrames = static_cast<size_t>(static_cast<double>(srcFrames) / ratio);
+    constexpr size_t kHardMaxDstFrames = 48000ULL * 425ULL;
+    dstFrames = std::min(dstFrames, kHardMaxDstFrames);
     dstStereo48k.resize(dstFrames * 2);
 
     for (size_t i = 0; i < dstFrames; ++i) {
@@ -674,13 +681,16 @@ bool AudioEngine::decodeMp3(const std::vector<uint8_t>& data, std::vector<int16_
 
 bool AudioEngine::decodeWav(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw,
                             int& outRate, int& outCh, size_t maxFrames) {
-    if (data.size() < 44 || std::memcmp(data.data(), "RIFF", 4) != 0) return false;
+    if (data.size() < 44 || std::memcmp(data.data(), "RIFF", 4) != 0 ||
+        std::memcmp(data.data() + 8, "WAVE", 4) != 0) {
+        return false;
+    }
     uint16_t channels = 0, bits = 0;
     uint32_t rate = 0;
     std::memcpy(&channels, data.data() + 22, 2);
     std::memcpy(&rate,     data.data() + 24, 4);
     std::memcpy(&bits,     data.data() + 34, 2);
-    if (bits != 16 || channels == 0 || rate == 0) return false;
+    if (bits != 16 || channels < 1 || channels > 8 || rate < 8000 || rate > 192000) return false;
 
     outRate = static_cast<int>(rate);
     outCh   = static_cast<int>(channels);
@@ -688,16 +698,20 @@ bool AudioEngine::decodeWav(const std::vector<uint8_t>& data, std::vector<int16_
     while (pos + 8 <= data.size()) {
         uint32_t chunkSize = 0;
         std::memcpy(&chunkSize, data.data() + pos + 4, 4);
+        size_t cSize = static_cast<size_t>(chunkSize);
         if (std::memcmp(data.data() + pos, "data", 4) == 0) {
             pos += 8;
-            size_t avail = std::min(static_cast<size_t>(chunkSize), data.size() - pos);
+            size_t avail = std::min(cSize, data.size() - pos);
             size_t maxBytes = maxFrames * static_cast<size_t>(channels) * 2;
             avail = std::min(avail, maxBytes);
             outRaw.resize(avail / 2);
             std::memcpy(outRaw.data(), data.data() + pos, outRaw.size() * 2);
             return !outRaw.empty();
         }
-        pos += 8 + chunkSize;
+        size_t remaining = data.size() - pos - 8;
+        size_t pad = (cSize & 1u);
+        if (cSize > remaining || pad > remaining - cSize) break;
+        pos += 8 + cSize + pad;
     }
     return false;
 }

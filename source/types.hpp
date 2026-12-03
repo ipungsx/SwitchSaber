@@ -238,7 +238,6 @@ struct EnchorSongInfo {
     std::string genre;
     std::string md5;
     int         lengthMs          = 0;
-    int         previewStartMs    = 0;
     uint8_t     availableDiffMask = kDiffAll;
     bool        downloaded        = false;
 };
