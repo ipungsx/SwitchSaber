@@ -49,24 +49,29 @@ public:
     void beginFrame(float timeSec, float beatEnergy, StageTheme theme);
     void endFrame();
 
-    // 3D World, Visualizers, Side Flashes, Notes & Flexible Sabers
-    void renderStage(float timeSec, float beatEnergy, float scrollSpeed, StageTheme theme);
+    // Seamless scrollDist-driven 3D stage for all 6 themes (3 Dark + 3 Bright)
+    void renderStage(float timeSec, float scrollDist, float beatEnergy, StageTheme theme);
     void renderMusicVisualizer(VisualizerStyle style,
                                const std::array<float, 16>& spectrum,
                                const std::array<float, 32>& waveform,
                                float timeSec, float beatEnergy, StageTheme theme);
     void renderSideFlash3D(float drumEnergy, float timeSec, StageTheme theme);
     void renderMenuShowcaseSabers(float timeSec, float beatEnergy, StageTheme theme);
-    void renderBeatNotes(const std::vector<BeatNote>& notes, float songTime, float noteSpeed, StageTheme theme);
+    void renderBeatNotes(const std::vector<BeatNote>& notes, float songTime, float noteSpeed,
+                         StageTheme theme, PlayStyle playStyle);
     void renderSaber(const SaberPose& saber, const glm::vec3& color);
+    void renderHandModeHandsAndTether(const SaberPose& leftPose, const SaberPose& rightPose,
+                                      bool joltActive, float timeSec, StageTheme theme);
     void renderEffects(const std::vector<SlicedHalf>& halves, const std::vector<SparkParticle>& sparks);
-    void renderCalibrationPreview(const SaberPose& leftSaber, const SaberPose& rightSaber, float progress, StageTheme theme);
+    void renderCalibrationPreview(const SaberPose& leftSaber, const SaberPose& rightSaber,
+                                  float progress, StageTheme theme);
 
     // 2D UI Engine (Virtual 1280x720 coordinate system)
     void beginUI();
     void endUI();
 
     void drawSideFlashOverlay(float drumEnergy, StageTheme theme);
+    void drawJoyConStrapDiagram(float cx, float cy, float timeSec);
     void drawRect(float x, float y, float w, float h, const glm::vec4& color);
     void drawRectGradientV(float x, float y, float w, float h, const glm::vec4& topColor, const glm::vec4& botColor);
     void drawRectGradientH(float x, float y, float w, float h, const glm::vec4& leftColor, const glm::vec4& rightColor);
@@ -109,7 +114,7 @@ private:
     void destroyMesh(Mesh& m);
     Mesh uploadMesh(const std::vector<Vertex3D>& verts);
 
-    void renderSkyBackdrop(const ThemeSpec& spec, float beatEnergy);
+    void renderSkyBackdrop(StageTheme theme, const ThemeSpec& spec, float beatEnergy, float timeSec);
     void drawMesh3D(const Mesh& mesh, const glm::mat4& model, const glm::vec3& color, float glow, float alpha);
     void drawCylinderSegment(const glm::vec3& p0, const glm::vec3& p1, float radius, const glm::vec3& color, float glow, float alpha);
     void flushColor3D(GLenum mode);
@@ -147,7 +152,7 @@ private:
     glm::mat4 m_view{1.0f};
     glm::mat4 m_proj{1.0f};
     glm::mat4 m_vp{1.0f};
-    glm::vec3 m_camPos{0.0f, 1.75f, 3.25f};
+    glm::vec3 m_camPos{0.0f, 1.78f, 3.25f};
 
     Mesh m_cubeMesh;
     Mesh m_diamondMesh;

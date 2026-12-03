@@ -21,9 +21,19 @@ struct SngArchive {
     std::string                        path;
 
     bool parseHeaderAndIndex(const std::string& filePath);
+    bool parseHeaderAndIndexFromMemory(const uint8_t* data, size_t size);
     bool extractFile(const std::string& filename, std::vector<uint8_t>& outData) const;
+
+    void unmaskBuffer(uint8_t* data, size_t len, size_t startOffsetInEntry = 0) const;
+
     bool findBestChartFile(std::string& outName) const;
     bool findBestAudioFile(std::string& outName) const;
+    bool findPreviewAudioFile(std::string& outName) const;
+
+    // Returns ALL music stems (song, guitar, bass, vocals, drums, keys, etc.) excluding preview.*
+    std::vector<std::string> findAllAudioStems() const;
+
+    const SngFileEntry* findEntry(const std::string& filename) const;
 };
 
 } // namespace ss

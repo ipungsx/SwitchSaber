@@ -9,22 +9,27 @@ namespace ss {
 
 struct SaberPose {
     glm::vec3 hiltPos{0.0f};
-    glm::vec3 tipPos{0.0f, 0.0f, -1.0f};      // Rigid target tip for precise hit collision
+    glm::vec3 tipPos{0.0f, 0.0f, -1.0f};
     glm::vec3 prevTipPos{0.0f, 0.0f, -1.0f};
     glm::vec3 tipVelocity{0.0f};
     glm::vec3 bladeDir{0.0f, 0.0f, -1.0f};
     float     swingSpeed = 0.0f;
 
-    // Flexible elastic tip spring state (renders a subtle curved whip on fast swings)
+    // Flexible elastic tip spring state
     glm::vec3 flexTipPos{0.0f, 0.0f, -1.0f};
     glm::vec3 flexTipVel{0.0f};
     glm::vec3 midControlPos{0.0f, 0.0f, -0.5f};
 
-    // High-resolution trail samples for bold glowing swing afterimages
+    // Hand Mode (Beta): 3D Cyber Fist position & velocity at punch plane
+    glm::vec3 handPos{0.0f, 1.15f, 0.25f};
+    glm::vec3 prevHandPos{0.0f, 1.15f, 0.25f};
+    glm::vec3 handVelocity{0.0f};
+
     struct TrailSample {
         glm::vec3 hilt;
         glm::vec3 mid;
         glm::vec3 tip;
+        glm::vec3 hand;
     };
     std::deque<TrailSample> trail;
 };
@@ -52,6 +57,11 @@ public:
     bool pressed(u64 btn) const { return (m_kDown & btn) != 0; }
     bool held(u64 btn) const { return (m_kHeld & btn) != 0; }
 
+    // Squeeze fists (ZL or ZR) in Hand Mode (Beta) to trigger Jolt Surge
+    bool isJoltSqueezed() const {
+        return held(HidNpadButton_ZL) || held(HidNpadButton_ZR);
+    }
+
     const SaberPose& getLeftSaber() const { return m_leftSaber; }
     const SaberPose& getRightSaber() const { return m_rightSaber; }
 
@@ -73,8 +83,8 @@ private:
     u64 m_kDown = 0;
     u64 m_kHeld = 0;
 
-    ControlMode m_mode = ControlMode::DualAnalog;
-    bool        m_calibrated = false;
+    ControlMode m_mode        = ControlMode::DualAnalog;
+    bool        m_calibrated  = false;
     bool        m_calibrating = false;
     float       m_calProgress = 0.0f;
     int         m_calSamples  = 0;

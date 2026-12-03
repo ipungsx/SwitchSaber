@@ -756,7 +756,7 @@ bool parseMidiToBeatmap(const std::vector<uint8_t>& midiBytes, Difficulty diff, 
 }
 
 bool loadBeatmapFromSng(const std::string& sngPath, Difficulty diff, Beatmap& outMap,
-                        std::vector<uint8_t>& outAudioData, std::string& outAudioExt) {
+                        std::vector<AudioStemData>& outStems) {
     SngArchive archive;
     if (!archive.parseHeaderAndIndex(sngPath)) return false;
 
@@ -784,14 +784,16 @@ bool loadBeatmapFromSng(const std::string& sngPath, Difficulty diff, Beatmap& ou
     }
     if (!parsed) return false;
 
-    outAudioData.clear();
-    outAudioExt.clear();
-    std::string audioFile;
-    if (archive.findBestAudioFile(audioFile)) {
-        if (archive.extractFile(audioFile, outAudioData)) {
-            size_t dot = audioFile.rfind('.');
+    // Extract ALL audio stems (song, vocals, guitar, bass, drums, keys, etc.) so nothing is missing
+    outStems.clear();
+    auto stemFiles = archive.findAllAudioStems();
+    for (const auto& stemName : stemFiles) {
+        AudioStemData stem;
+        if (archive.extractFile(stemName, stem.bytes) && !stem.bytes.empty()) {
+            size_t dot = stemName.rfind('.');
             if (dot != std::string::npos) {
-                outAudioExt = audioFile.substr(dot + 1);
+                stem.ext = stemName.substr(dot + 1);
+                outStems.push_back(std::move(stem));
             }
         }
     }

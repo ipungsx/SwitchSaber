@@ -23,12 +23,12 @@ bool parseChartToBeatmap(const std::string& chartText, Difficulty diff, Beatmap&
 
 bool parseMidiToBeatmap(const std::vector<uint8_t>& midiBytes, Difficulty diff, Beatmap& outMap);
 
+// Extracts ALL audio stems from .sng so vocals, guitar, bass, drums, and backing mix cleanly together
 bool loadBeatmapFromSng(const std::string& sngPath, Difficulty diff, Beatmap& outMap,
-                        std::vector<uint8_t>& outAudioData, std::string& outAudioExt);
+                        std::vector<AudioStemData>& outStems);
 
 std::vector<SongEntry> scanDownloadedSongs(const std::string& songsDir);
 
-// Detect available difficulties inside a .chart or .mid file
 uint8_t detectChartDifficultyMask(const std::string& chartText);
 uint8_t detectMidiDifficultyMask(const std::vector<uint8_t>& midiBytes);
 

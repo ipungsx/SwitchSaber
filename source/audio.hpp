@@ -1,5 +1,7 @@
 #pragma once
 
+#include "types.hpp"
+
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -15,7 +17,8 @@ enum class SfxType : uint8_t {
     SaberSlice,
     SaberMiss,
     CalibrateTick,
-    CalibrateDone
+    CalibrateDone,
+    JoltActivate
 };
 
 class AudioEngine {
@@ -27,7 +30,12 @@ public:
     void shutdown();
 
     void startBuiltinTrack(int trackIndex, float bpm, float durationSec);
-    bool startExternalAudio(const std::vector<uint8_t>& encodedBytes, const std::string& ext);
+
+    // Decode & mix ALL multi-track stems (song, vocals, guitar, bass, drums, keys...) into full stereo
+    bool startExternalAudioStems(const std::vector<AudioStemData>& stems);
+
+    // Play streamed Enchor.us song preview stems in browser before downloading
+    bool startPreviewStems(const std::vector<AudioStemData>& stems);
 
     void stopTrack();
     void setPaused(bool paused);
@@ -49,11 +57,12 @@ private:
     void synthSample(double t, float& outL, float& outR);
     void analyzeAudioBlock(const float* monoSamples, int count);
 
-    bool decodeOgg(const std::vector<uint8_t>& data);
-    bool decodeOpus(const std::vector<uint8_t>& data);
-    bool decodeMp3(const std::vector<uint8_t>& data);
-    bool decodeWav(const std::vector<uint8_t>& data);
-    void resampleTo48k(const std::vector<int16_t>& src, int srcRate, int srcChannels);
+    bool decodeStemTo48kStereo(const AudioStemData& stem, std::vector<int16_t>& outStereo48k, size_t maxFrames);
+    bool decodeOgg(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw, int& outRate, int& outCh, size_t maxFrames);
+    bool decodeOpus(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw, int& outRate, int& outCh, size_t maxFrames);
+    bool decodeMp3(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw, int& outRate, int& outCh, size_t maxFrames);
+    bool decodeWav(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw, int& outRate, int& outCh, size_t maxFrames);
+    void resampleTo48k(const std::vector<int16_t>& src, int srcRate, int srcChannels, std::vector<int16_t>& dstStereo48k);
 
     struct ActiveSfx {
         SfxType type   = SfxType::MenuMove;
@@ -75,10 +84,11 @@ private:
     std::atomic<float>    m_beatEnergy{0.0f};
     std::atomic<float>    m_drumEnergy{0.0f};
 
-    // Real-time drum LPF & spectrum state
-    float                 m_bassLpf = 0.0f;
-    float                 m_bassAvg = 0.05f;
-    float                 m_drumEnv = 0.0f;
+    // 2-stage low-pass drum kick detector & spectrum state
+    float                 m_bassLpf1 = 0.0f;
+    float                 m_bassLpf2 = 0.0f;
+    float                 m_bassAvg  = 0.04f;
+    float                 m_drumEnv  = 0.0f;
     mutable std::mutex    m_analysisMutex;
     std::array<float, 16> m_spectrum{};
     std::array<float, 32> m_waveform{};

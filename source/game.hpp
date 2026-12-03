@@ -25,15 +25,19 @@ private:
     const char* L(const char* en, const char* id) const;
     const char* diffLabel(Difficulty d) const;
     const char* visualizerLabel(VisualizerStyle v) const;
+    const char* playStyleLabel(PlayStyle p) const;
 
     void refreshLocalSongs();
     void ensureValidDifficultyForSelected();
     void cycleDifficultyForSelected(int delta);
     void startSelectedSong(bool requireCalibrationCheck);
     void beginGameplayNow();
+    void adaptChartForHandMode();
+    void stopEnchorPreview();
 
     // Update handlers
     void updateAppletWarning(float dt);
+    void updateSafetyIntro(float dt);
     void updateMainMenu(float dt);
     void updateSongSelect(float dt);
     void updateEnchorBrowser(float dt);
@@ -48,6 +52,7 @@ private:
 
     // Render handlers
     void renderAppletWarning();
+    void renderSafetyIntro();
     void renderMainMenu();
     void renderSongSelect();
     void renderEnchorBrowser();
@@ -60,8 +65,9 @@ private:
     void renderAbout();
     void renderTopStatusBar();
 
-    // Gameplay slash helpers
+    // Gameplay slash / Hand Mode (Beta) helpers
     void checkSaberHits(const SaberPose& saber, SaberSide side, float songTime);
+    void checkHandModeHits(float songTime, float dt);
     void spawnSliceVfx(const glm::vec3& pos, const glm::vec3& vel, const glm::vec3& color);
     void addPopup(const std::string& text, const glm::vec3& color, int lane, int row);
 
@@ -70,14 +76,17 @@ private:
     AudioEngine  m_audio;
     EnchorClient m_enchor;
 
-    AppScreen m_screen        = AppScreen::MainMenu;
+    AppScreen m_screen        = AppScreen::SafetyIntro;
     AppScreen m_calReturnTo   = AppScreen::MainMenu;
     bool      m_pendingLaunch = false;
     bool      m_shouldExit    = false;
     bool      m_isAppletMode  = false;
 
-    float m_timeSec   = 0.0f;
-    float m_fpsSmooth = 60.0f;
+    float m_timeSec      = 0.0f;
+    float m_scrollDist   = 0.0f;
+    float m_fpsSmooth    = 60.0f;
+    float m_safetyTimer  = 0.0f;
+    float m_drumFlashVis = 0.0f;
 
     // Navigation cursors
     int         m_menuIdx      = 0;
@@ -90,6 +99,8 @@ private:
     Difficulty  m_difficulty   = Difficulty::Hard;
     bool        m_enchorLoaded = false;
     std::string m_enchorQuery;
+    std::string m_previewingMd5;
+    std::string m_previewingName;
 
     // Song library & active gameplay state
     std::vector<SongEntry> m_localSongs;

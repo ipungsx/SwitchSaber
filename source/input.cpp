@@ -8,7 +8,8 @@ namespace ss {
 
 namespace {
 
-constexpr float  kBladeLength = 1.38f;
+// Longer VR-like reach extending from player foreground right into the hit plane (Z = 0)
+constexpr float  kBladeLength = 1.88f;
 constexpr size_t kMaxTrail    = 18;
 
 glm::mat3 toGlmMat3(const HidDirectionState& d) {
@@ -57,13 +58,16 @@ void InputManager::init() {
     hidInitializeVibrationDevices(m_vibHandles, 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual);
 
     auto initPose = [](SaberPose& s, float sideSign) {
-        s.hiltPos       = glm::vec3(sideSign * 0.75f, 0.95f, 0.45f);
-        s.bladeDir      = glm::normalize(glm::vec3(0.0f, 0.18f, -1.0f));
+        // Closer VR first-person foreground hilt placement (camera sits at Z=3.25)
+        s.hiltPos       = glm::vec3(sideSign * 0.56f, 1.08f, 1.86f);
+        s.bladeDir      = glm::normalize(glm::vec3(0.0f, 0.14f, -1.0f));
         s.tipPos        = s.hiltPos + s.bladeDir * kBladeLength;
         s.prevTipPos    = s.tipPos;
         s.flexTipPos    = s.tipPos;
         s.flexTipVel    = glm::vec3(0.0f);
-        s.midControlPos = s.hiltPos + s.bladeDir * (kBladeLength * 0.52f);
+        s.midControlPos = s.hiltPos + s.bladeDir * (kBladeLength * 0.54f);
+        s.handPos       = glm::vec3(sideSign * 0.65f, 1.15f, 0.55f);
+        s.prevHandPos   = s.handPos;
     };
     initPose(m_leftSaber,  -1.0f);
     initPose(m_rightSaber,  1.0f);
@@ -166,38 +170,33 @@ void InputManager::update(float dt, const GameplaySettings& settings) {
 }
 
 void InputManager::updateSaberElasticity(SaberPose& saber, float dt) {
-    // Spring-damper tip flexibility: hilt & lower blade stay crisp while the tip
-    // bends subtly during fast swings with natural elastic rebound.
-    constexpr float kStiffness = 260.0f;
-    constexpr float kDamping   = 22.0f;
+    constexpr float kStiffness = 240.0f;
+    constexpr float kDamping   = 20.0f;
 
     glm::vec3 displacement = saber.tipPos - saber.flexTipPos;
     glm::vec3 accel = displacement * kStiffness - saber.flexTipVel * kDamping;
     saber.flexTipVel += accel * dt;
     saber.flexTipPos += saber.flexTipVel * dt;
 
-    // Limit maximum bend so the blade stays sleek and physically believable (slight whip, never floppy)
     glm::vec3 bend = saber.flexTipPos - saber.tipPos;
     float bendLen = glm::length(bend);
-    constexpr float kMaxBend = 0.24f;
+    constexpr float kMaxBend = 0.28f;
     if (bendLen > kMaxBend) {
         saber.flexTipPos = saber.tipPos + (bend / bendLen) * kMaxBend;
     }
 
-    // Preserve blade length from hilt to flexible tip
     glm::vec3 toFlex = saber.flexTipPos - saber.hiltPos;
     float curLen = glm::length(toFlex);
     if (curLen > 0.05f) {
         saber.flexTipPos = saber.hiltPos + (toFlex / curLen) * kBladeLength;
     }
 
-    // Quadratic Bezier control point stays aligned closer to rigid base -> curves mostly near the tip!
-    glm::vec3 rigidMid = saber.hiltPos + saber.bladeDir * (kBladeLength * 0.54f);
-    saber.midControlPos = glm::mix(rigidMid, 0.5f * (saber.hiltPos + saber.flexTipPos), 0.28f);
+    glm::vec3 rigidMid = saber.hiltPos + saber.bladeDir * (kBladeLength * 0.56f);
+    saber.midControlPos = glm::mix(rigidMid, 0.5f * (saber.hiltPos + saber.flexTipPos), 0.30f);
 }
 
 void InputManager::pushTrail(SaberPose& saber) {
-    saber.trail.push_front({saber.hiltPos, saber.midControlPos, saber.flexTipPos});
+    saber.trail.push_front({saber.hiltPos, saber.midControlPos, saber.flexTipPos, saber.handPos});
     while (saber.trail.size() > kMaxTrail) {
         saber.trail.pop_back();
     }
@@ -223,27 +222,38 @@ void InputManager::updateDualAnalog(float dt, const GameplaySettings& settings) 
     m_smoothStickR = glm::mix(m_smoothStickR, rawR, alpha);
 
     auto applyAnalogToSaber = [&](SaberPose& saber, const glm::vec2& stick, float sideSign) {
-        saber.prevTipPos = saber.tipPos;
+        saber.prevTipPos  = saber.tipPos;
+        saber.prevHandPos = saber.handPos;
 
-        float baseX = sideSign * 0.72f;
-        float baseY = 1.05f;
+        // First-person VR-style closer hilt placement (Z = 1.86) with longer 1.88 blade crossing Z = 0
+        float baseX = sideSign * 0.56f;
+        float baseY = 1.06f;
         saber.hiltPos = glm::vec3(
-            baseX + stick.x * 0.88f,
-            baseY + stick.y * 0.56f,
-            0.55f
+            baseX + stick.x * 0.62f,
+            baseY + stick.y * 0.42f,
+            1.86f
         );
 
         glm::vec3 aim = glm::normalize(glm::vec3(
-            stick.x * 1.18f,
-            stick.y * 1.18f + 0.12f,
+            stick.x * 0.88f,
+            stick.y * 0.86f + 0.10f,
             -1.0f
         ));
         saber.bladeDir = aim;
         saber.tipPos   = saber.hiltPos + aim * kBladeLength;
 
+        // Hand Mode (Beta): Cyber fist glides across the full 4x3 playfield and lunges forward on punch
+        float punchThrust = std::clamp(glm::length(stick) * 0.55f, 0.0f, 0.65f);
+        saber.handPos = glm::vec3(
+            sideSign * 0.52f + stick.x * 1.15f,
+            1.22f + stick.y * 0.85f,
+            0.78f - punchThrust
+        );
+
         float safeDt = std::max(dt, 0.001f);
-        saber.tipVelocity = (saber.tipPos - saber.prevTipPos) / safeDt;
-        saber.swingSpeed  = glm::length(glm::vec2(saber.tipVelocity.x, saber.tipVelocity.y));
+        saber.tipVelocity  = (saber.tipPos - saber.prevTipPos) / safeDt;
+        saber.handVelocity = (saber.handPos - saber.prevHandPos) / safeDt;
+        saber.swingSpeed   = glm::length(glm::vec2(saber.tipVelocity.x, saber.tipVelocity.y));
 
         updateSaberElasticity(saber, safeDt);
         pushTrail(saber);
@@ -264,23 +274,33 @@ void InputManager::updateJoyConMotion(float dt, const GameplaySettings& settings
 
     auto applySensorToSaber = [&](SaberPose& saber, const HidSixAxisSensorState& st,
                                   const glm::mat3& calMat, const glm::vec3& gyroBias, float sideSign) {
-        saber.prevTipPos = saber.tipPos;
+        saber.prevTipPos  = saber.tipPos;
+        saber.prevHandPos = saber.handPos;
 
         glm::mat3 cur = toGlmMat3(st.direction);
         glm::mat3 rel = glm::transpose(calMat) * cur;
         glm::vec3 fwd = rel * glm::vec3(0.0f, 1.0f, 0.0f);
 
-        float aimX = std::clamp(fwd.x * 1.65f * sens, -1.5f, 1.5f);
-        float aimY = std::clamp(fwd.z * 1.55f * sens, -1.25f, 1.35f);
+        float aimX = std::clamp(fwd.x * 1.35f * sens, -1.25f, 1.25f);
+        float aimY = std::clamp(fwd.z * 1.30f * sens, -1.10f, 1.20f);
 
+        // Closer VR foreground hilt position (Z = 1.86) with longer 1.88 blade crossing Z = 0
         saber.hiltPos = glm::vec3(
-            sideSign * 0.72f + aimX * 0.55f,
-            1.02f + aimY * 0.42f,
-            0.55f
+            sideSign * 0.56f + aimX * 0.44f,
+            1.04f + aimY * 0.34f,
+            1.86f
         );
 
-        saber.bladeDir = glm::normalize(glm::vec3(aimX, aimY + 0.1f, -1.0f));
+        saber.bladeDir = glm::normalize(glm::vec3(aimX * 0.78f, aimY * 0.78f + 0.08f, -1.0f));
         saber.tipPos   = saber.hiltPos + saber.bladeDir * kBladeLength;
+
+        // Hand Mode (Beta): map Joy-Con aim + forward linear acceleration into responsive punch depth
+        float accelPunch = std::clamp((std::fabs(st.acceleration.y) + std::fabs(st.acceleration.x)) * 0.25f, 0.0f, 0.70f);
+        saber.handPos = glm::vec3(
+            sideSign * 0.52f + aimX * 1.05f,
+            1.22f + aimY * 0.78f,
+            0.80f - accelPunch
+        );
 
         glm::vec3 posVel = (saber.tipPos - saber.prevTipPos) / safeDt;
         glm::vec3 gyro(
@@ -290,8 +310,9 @@ void InputManager::updateJoyConMotion(float dt, const GameplaySettings& settings
         );
         glm::vec3 gyroBoost(-gyro.z * 1.4f, gyro.x * 1.4f, 0.0f);
 
-        saber.tipVelocity = posVel * 0.75f + gyroBoost * 0.25f;
-        saber.swingSpeed  = glm::length(glm::vec2(saber.tipVelocity.x, saber.tipVelocity.y));
+        saber.tipVelocity  = posVel * 0.75f + gyroBoost * 0.25f;
+        saber.handVelocity = (saber.handPos - saber.prevHandPos) / safeDt;
+        saber.swingSpeed   = glm::length(glm::vec2(saber.tipVelocity.x, saber.tipVelocity.y));
 
         updateSaberElasticity(saber, safeDt);
         pushTrail(saber);

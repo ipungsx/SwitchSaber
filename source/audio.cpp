@@ -2,6 +2,7 @@
 
 #include <SDL.h>
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <mpg123.h>
@@ -23,8 +24,8 @@ struct MemReader {
 
 size_t ovReadMem(void* ptr, size_t size, size_t nmemb, void* datasource) {
     auto* r = static_cast<MemReader*>(datasource);
-    size_t bytes = size * nmemb;
-    size_t avail = (r->pos < r->size) ? (r->size - r->pos) : 0;
+    size_t bytes  = size * nmemb;
+    size_t avail  = (r->pos < r->size) ? (r->size - r->pos) : 0;
     size_t toRead = std::min(bytes, avail);
     if (toRead > 0) {
         std::memcpy(ptr, r->data + r->pos, toRead);
@@ -108,20 +109,110 @@ void AudioEngine::startBuiltinTrack(int trackIndex, float bpm, float durationSec
     m_playing.store(true);
 }
 
-bool AudioEngine::startExternalAudio(const std::vector<uint8_t>& encodedBytes, const std::string& ext) {
+bool AudioEngine::startExternalAudioStems(const std::vector<AudioStemData>& stems) {
     m_playing.store(false);
-    if (encodedBytes.empty()) return false;
+    if (stems.empty()) return false;
 
-    std::string low = ext;
-    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // Decode & sum ALL stems (vocals, guitar, bass, drums, keys, backing) into float mix buffer
+    // Cap at 7 minutes stereo (48000 * 420 frames) for memory safety even on long albums
+    constexpr size_t kMaxSongFrames = 48000ULL * 420ULL;
+    std::vector<float> mixFloat;
+    int decodedCount = 0;
 
-    bool decoded = false;
-    if (low == "ogg")       decoded = decodeOgg(encodedBytes);
-    else if (low == "opus") decoded = decodeOpus(encodedBytes);
-    else if (low == "mp3")  decoded = decodeMp3(encodedBytes);
-    else if (low == "wav")  decoded = decodeWav(encodedBytes);
+    for (const auto& stem : stems) {
+        std::vector<int16_t> stemPcm;
+        if (!decodeStemTo48kStereo(stem, stemPcm, kMaxSongFrames) || stemPcm.empty()) continue;
 
-    if (!decoded) return false;
+        if (stemPcm.size() > mixFloat.size()) {
+            mixFloat.resize(stemPcm.size(), 0.0f);
+        }
+        for (size_t i = 0; i < stemPcm.size(); ++i) {
+            mixFloat[i] += static_cast<float>(stemPcm[i]) / 32768.0f;
+        }
+        decodedCount++;
+    }
+
+    if (decodedCount == 0 || mixFloat.empty()) return false;
+
+    // Normalize & apply transparent soft-limiter so multi-stem songs sound loud, clear, and punchy
+    float peak = 0.001f;
+    for (float s : mixFloat) {
+        float a = std::fabs(s);
+        if (a > peak) peak = a;
+    }
+    float gain = (peak > 1.0f) ? (0.94f / peak) : 1.0f;
+    // Boost quiet mixes slightly while preserving dynamics
+    if (decodedCount > 1 && peak > 1.35f) {
+        // Gentle headroom balance so loud vocals + drums stay full-bodied
+        gain = std::min(1.0f, 1.12f / peak);
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(m_pcmMutex);
+        m_pcmBuffer.resize(mixFloat.size());
+        for (size_t i = 0; i < mixFloat.size(); ++i) {
+            float v = mixFloat[i] * gain;
+            if (std::fabs(v) > 0.90f) {
+                v = std::tanh(v * 1.15f) / std::tanh(1.15f);
+            }
+            m_pcmBuffer[i] = clampS16(v);
+        }
+    }
+
+    m_useSynth.store(false);
+    m_playedFrames.store(0);
+    m_paused.store(false);
+    m_playing.store(true);
+    return true;
+}
+
+bool AudioEngine::startPreviewStems(const std::vector<AudioStemData>& stems) {
+    m_playing.store(false);
+    if (stems.empty()) return false;
+
+    // Cap preview playback at ~22 seconds for instant decode & snappy browsing
+    constexpr size_t kMaxPreviewFrames = 48000ULL * 22ULL;
+    std::vector<float> mixFloat;
+    int decodedCount = 0;
+
+    for (const auto& stem : stems) {
+        std::vector<int16_t> stemPcm;
+        if (!decodeStemTo48kStereo(stem, stemPcm, kMaxPreviewFrames) || stemPcm.empty()) continue;
+
+        if (stemPcm.size() > mixFloat.size()) {
+            mixFloat.resize(stemPcm.size(), 0.0f);
+        }
+        for (size_t i = 0; i < stemPcm.size(); ++i) {
+            mixFloat[i] += static_cast<float>(stemPcm[i]) / 32768.0f;
+        }
+        decodedCount++;
+    }
+
+    if (decodedCount == 0 || mixFloat.empty()) return false;
+
+    float peak = 0.001f;
+    for (float s : mixFloat) peak = std::max(peak, std::fabs(s));
+    float gain = (peak > 1.0f) ? (0.92f / peak) : 1.0f;
+
+    // Apply smooth 0.35s fade-in and 1.2s fade-out on preview clip
+    size_t totalFrames = mixFloat.size() / 2;
+    size_t fadeInF  = std::min<size_t>(totalFrames / 6, 48000 / 3);
+    size_t fadeOutF = std::min<size_t>(totalFrames / 4, 48000 + 9600);
+
+    {
+        std::lock_guard<std::mutex> lock(m_pcmMutex);
+        m_pcmBuffer.resize(mixFloat.size());
+        for (size_t f = 0; f < totalFrames; ++f) {
+            float env = 1.0f;
+            if (f < fadeInF) {
+                env = static_cast<float>(f) / static_cast<float>(std::max<size_t>(1, fadeInF));
+            } else if (f + fadeOutF > totalFrames) {
+                env = static_cast<float>(totalFrames - f) / static_cast<float>(std::max<size_t>(1, fadeOutF));
+            }
+            m_pcmBuffer[f * 2]     = clampS16(mixFloat[f * 2]     * gain * env);
+            m_pcmBuffer[f * 2 + 1] = clampS16(mixFloat[f * 2 + 1] * gain * env);
+        }
+    }
 
     m_useSynth.store(false);
     m_playedFrames.store(0);
@@ -173,6 +264,7 @@ void AudioEngine::playSfx(SfxType sfx) {
                 case SfxType::SaberMiss:     slot.length = kSampleRate / 6;  break;
                 case SfxType::CalibrateTick: slot.length = kSampleRate / 14; break;
                 case SfxType::CalibrateDone: slot.length = kSampleRate / 3;  break;
+                case SfxType::JoltActivate:  slot.length = static_cast<int>(kSampleRate * 0.32f); break;
             }
             slot.active = true;
             return;
@@ -190,29 +282,40 @@ void AudioEngine::sdlCallback(void* userdata, uint8_t* stream, int len) {
 void AudioEngine::analyzeAudioBlock(const float* monoSamples, int count) {
     if (count <= 0) return;
 
-    // 1. Low-frequency drum kick detector (~155 Hz 1-pole LPF)
-    constexpr float kAlpha = 0.020f;
+    // 1. Responsive 2-stage Low-Pass Drum Kick detector (~170 Hz cutoff)
+    constexpr float kAlpha = 0.024f;
     float bassSq = 0.0f;
+    float bassPeak = 0.0f;
     for (int i = 0; i < count; ++i) {
-        m_bassLpf += kAlpha * (monoSamples[i] - m_bassLpf);
-        bassSq += m_bassLpf * m_bassLpf;
+        m_bassLpf1 += kAlpha * (monoSamples[i] - m_bassLpf1);
+        m_bassLpf2 += kAlpha * (m_bassLpf1 - m_bassLpf2);
+        float b = m_bassLpf2 * 1.85f; // Gain compensation for 2-pole filter
+        bassSq += b * b;
+        float ab = std::fabs(b);
+        if (ab > bassPeak) bassPeak = ab;
     }
     float bassRms = std::sqrt(bassSq / static_cast<float>(count));
-    m_bassAvg = m_bassAvg * 0.94f + bassRms * 0.06f;
+    float bassMetric = bassRms * 0.65f + bassPeak * 0.35f;
+    m_bassAvg = m_bassAvg * 0.91f + bassMetric * 0.09f;
 
     float drumHit = 0.0f;
-    if (bassRms > m_bassAvg * 1.18f && bassRms > 0.045f) {
-        drumHit = std::clamp((bassRms - m_bassAvg * 0.9f) * 3.8f, 0.0f, 1.0f);
+    if (bassMetric > m_bassAvg * 1.06f && bassMetric > 0.03f) {
+        float ratio = (bassMetric - m_bassAvg * 0.85f) / std::max(0.06f, m_bassAvg);
+        drumHit = std::clamp(ratio * 1.15f + bassMetric * 0.65f, 0.0f, 1.0f);
+    } else if (bassMetric > 0.14f) {
+        // Sustained strong bass groove keeps gentle glow alive
+        drumHit = std::clamp((bassMetric - 0.10f) * 1.8f, 0.0f, 0.55f);
     }
-    // Smooth attack & comfortable eye-safe exponential decay
+
+    // Fast punchy attack + visible smooth decay (~180ms tail so 60Hz frames always catch full flash!)
     if (drumHit > m_drumEnv) {
-        m_drumEnv = m_drumEnv * 0.35f + drumHit * 0.65f;
+        m_drumEnv = m_drumEnv * 0.20f + drumHit * 0.80f;
     } else {
-        m_drumEnv *= 0.80f;
+        m_drumEnv *= 0.90f;
     }
     m_drumEnergy.store(std::clamp(m_drumEnv, 0.0f, 1.0f));
 
-    // 2. Fast 16-band logarithmic Goertzel spectrum analyzer (subsampled by 4 -> 12kHz effective)
+    // 2. Fast 16-band logarithmic Goertzel spectrum analyzer
     static const float kBandFreqs[16] = {
         55.0f, 85.0f, 125.0f, 180.0f,
         250.0f, 350.0f, 490.0f, 680.0f,
@@ -237,7 +340,6 @@ void AudioEngine::analyzeAudioBlock(const float* monoSamples, int count) {
             }
             float power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
             float mag = std::sqrt(std::max(0.0f, power)) / static_cast<float>(nSub);
-            // Perceptual tilt so highs remain visible alongside bass
             float gain = 3.2f + static_cast<float>(b) * 0.32f;
             newBands[b] = std::clamp(mag * gain, 0.0f, 1.0f);
         }
@@ -269,9 +371,9 @@ void AudioEngine::synthSample(double t, float& outL, float& outR) {
     int beatIdx    = static_cast<int>(beatPos);
     double beatFrac = beatPos - std::floor(beatPos);
 
-    double kickEnv = std::exp(-beatFrac * 14.0);
-    double kickFreq = 46.0 + 115.0 * std::exp(-beatFrac * 28.0);
-    float kick = static_cast<float>(std::sin(kTwoPi * kickFreq * beatFrac * beatDur) * kickEnv * 0.48);
+    double kickEnv = std::exp(-beatFrac * 13.0);
+    double kickFreq = 46.0 + 120.0 * std::exp(-beatFrac * 26.0);
+    float kick = static_cast<float>(std::sin(kTwoPi * kickFreq * beatFrac * beatDur) * kickEnv * 0.52);
 
     float snare = 0.0f;
     if ((beatIdx % 2) == 1) {
@@ -329,8 +431,8 @@ void AudioEngine::mixAudio(int16_t* outStereo, int numFrames) {
             }
             if (i < analyzeN) monoBuf[i] = 0.5f * (l + r);
             energyAccum += std::fabs(l) + std::fabs(r);
-            outStereo[i * 2]     = clampS16(l * 0.85f);
-            outStereo[i * 2 + 1] = clampS16(r * 0.85f);
+            outStereo[i * 2]     = clampS16(l * 0.90f);
+            outStereo[i * 2 + 1] = clampS16(r * 0.90f);
         }
         m_playedFrames.store(framePos);
     } else if (playing && synth) {
@@ -355,24 +457,24 @@ void AudioEngine::mixAudio(int16_t* outStereo, int numFrames) {
         std::memset(monoBuf, 0, static_cast<size_t>(analyzeN) * sizeof(float));
     }
 
-    float avgEnergy = std::clamp(energyAccum / static_cast<float>(std::max(1, numFrames) * 1.4f), 0.0f, 1.0f);
+    float avgEnergy = std::clamp(energyAccum / static_cast<float>(std::max(1, numFrames) * 1.35f), 0.0f, 1.0f);
     m_beatEnergy.store(avgEnergy);
     if (playing) {
         analyzeAudioBlock(monoBuf, analyzeN);
     } else {
-        m_drumEnv *= 0.82f;
+        m_drumEnv *= 0.84f;
         m_drumEnergy.store(m_drumEnv);
     }
 
-    // Mix UI & juicy Saber Slice SFX
+    // Mix UI, Watermelon-Cleave Slice & Jolt SFX
     std::lock_guard<std::mutex> lock(m_sfxMutex);
     for (auto& slot : m_sfxSlots) {
         if (!slot.active) continue;
         for (int i = 0; i < numFrames && slot.active; ++i) {
-            float p = static_cast<float>(slot.frame) / static_cast<float>(std::max(1, slot.length));
+            float p   = static_cast<float>(slot.frame) / static_cast<float>(std::max(1, slot.length));
             float env = (1.0f - p) * (1.0f - p);
-            float s = 0.0f;
-            float t = static_cast<float>(slot.frame) / static_cast<float>(kSampleRate);
+            float s   = 0.0f;
+            float t   = static_cast<float>(slot.frame) / static_cast<float>(kSampleRate);
 
             switch (slot.type) {
                 case SfxType::MenuMove:
@@ -382,29 +484,22 @@ void AudioEngine::mixAudio(int16_t* outStereo, int numFrames) {
                     s = (std::sin(kTwoPi * 520.0f * t) + 0.5f * std::sin(kTwoPi * 1040.0f * t)) * env * 0.26f;
                     break;
                 case SfxType::SaberSlice: {
-                    // Layered "juicy big watermelon cleave + crisp plasma blade" SFX
-                    // 1. Crisp initial rind crack & plasma snap (first 30ms)
                     float snapEnv = std::exp(-p * 18.0f);
                     float snapTone = std::sin(kTwoPi * (2300.0f * std::exp(-p * 9.0f) + 420.0f) * t);
-
-                    // 2. Deep heavy fleshy thud / hollow watermelon split (punchy 265Hz -> 62Hz sweep)
                     float thudEnv = std::exp(-p * 7.5f);
                     float thudFreq = 62.0f + 205.0f * std::exp(-p * 11.0f);
                     float thud = std::sin(kTwoPi * thudFreq * t) * thudEnv * 0.52f;
 
-                    // 3. Crisp juicy burst & wet splatter texture (band-modulated noise + micro-pops)
                     uint32_t h1 = static_cast<uint32_t>(slot.frame) * 747796405u + 2891336453u;
                     uint32_t h2 = static_cast<uint32_t>(slot.frame + 7) * 277803737u + 1013904223u;
                     float n1 = (static_cast<float>(h1 & 0xFFFF) / 32768.0f) - 1.0f;
                     float n2 = (static_cast<float>(h2 & 0xFFFF) / 32768.0f) - 1.0f;
-                    float crispNoise = (n1 - n2 * 0.65f); // High-passed crisp crackle
+                    float crispNoise = (n1 - n2 * 0.65f);
                     float wetMod = 0.55f + 0.45f * std::sin(kTwoPi * (38.0f + 95.0f * (1.0f - p)) * t);
                     float juicyBurst = crispNoise * wetMod * std::exp(-p * 5.2f) * 0.40f;
 
-                    // 4. Resonant watery pop harmonic around 950Hz -> 310Hz
                     float popFreq = 310.0f + 680.0f * std::exp(-p * 6.5f);
                     float wetPop = std::sin(kTwoPi * popFreq * t) * std::exp(-p * 9.5f) * 0.24f;
-
                     s = (snapTone * snapEnv * 0.28f + thud + juicyBurst + wetPop) * 0.85f;
                     break;
                 }
@@ -417,6 +512,11 @@ void AudioEngine::mixAudio(int16_t* outStereo, int numFrames) {
                 case SfxType::CalibrateDone:
                     s = (std::sin(kTwoPi * 587.3f * t) + std::sin(kTwoPi * 880.0f * t) + std::sin(kTwoPi * 1174.6f * t)) * env * 0.20f;
                     break;
+                case SfxType::JoltActivate: {
+                    float fRise = 240.0f + 1350.0f * p * p;
+                    s = (std::sin(kTwoPi * fRise * t) * 0.6f + std::sin(kTwoPi * fRise * 1.5f * t) * 0.4f) * (1.0f - p * 0.6f) * 0.36f;
+                    break;
+                }
             }
 
             float curL = static_cast<float>(outStereo[i * 2])     / 32768.0f + s;
@@ -432,20 +532,20 @@ void AudioEngine::mixAudio(int16_t* outStereo, int numFrames) {
     }
 }
 
-void AudioEngine::resampleTo48k(const std::vector<int16_t>& src, int srcRate, int srcChannels) {
-    std::lock_guard<std::mutex> lock(m_pcmMutex);
-    m_pcmBuffer.clear();
+void AudioEngine::resampleTo48k(const std::vector<int16_t>& src, int srcRate, int srcChannels,
+                                std::vector<int16_t>& dstStereo48k) {
+    dstStereo48k.clear();
     if (src.empty() || srcRate <= 0 || srcChannels <= 0) return;
 
     size_t srcFrames = src.size() / static_cast<size_t>(srcChannels);
     if (srcRate == kSampleRate && srcChannels == 2) {
-        m_pcmBuffer = src;
+        dstStereo48k = src;
         return;
     }
 
     double ratio = static_cast<double>(srcRate) / static_cast<double>(kSampleRate);
     size_t dstFrames = static_cast<size_t>(static_cast<double>(srcFrames) / ratio);
-    m_pcmBuffer.resize(dstFrames * 2);
+    dstStereo48k.resize(dstFrames * 2);
 
     for (size_t i = 0; i < dstFrames; ++i) {
         double srcIdx = static_cast<double>(i) * ratio;
@@ -458,12 +558,31 @@ void AudioEngine::resampleTo48k(const std::vector<int16_t>& src, int srcRate, in
         float r0 = (srcChannels >= 2) ? src[i0 * srcChannels + 1] : l0;
         float r1 = (srcChannels >= 2) ? src[i1 * srcChannels + 1] : l1;
 
-        m_pcmBuffer[i * 2]     = static_cast<int16_t>(l0 + (l1 - l0) * frac);
-        m_pcmBuffer[i * 2 + 1] = static_cast<int16_t>(r0 + (r1 - r0) * frac);
+        dstStereo48k[i * 2]     = static_cast<int16_t>(l0 + (l1 - l0) * frac);
+        dstStereo48k[i * 2 + 1] = static_cast<int16_t>(r0 + (r1 - r0) * frac);
     }
 }
 
-bool AudioEngine::decodeOgg(const std::vector<uint8_t>& data) {
+bool AudioEngine::decodeStemTo48kStereo(const AudioStemData& stem, std::vector<int16_t>& outStereo48k, size_t maxFrames) {
+    if (stem.bytes.empty()) return false;
+    std::string low = stem.ext;
+    for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    std::vector<int16_t> raw;
+    int rate = 48000, ch = 2;
+    bool ok = false;
+    if (low == "ogg")       ok = decodeOgg(stem.bytes, raw, rate, ch, maxFrames);
+    else if (low == "opus") ok = decodeOpus(stem.bytes, raw, rate, ch, maxFrames);
+    else if (low == "mp3")  ok = decodeMp3(stem.bytes, raw, rate, ch, maxFrames);
+    else if (low == "wav")  ok = decodeWav(stem.bytes, raw, rate, ch, maxFrames);
+
+    if (!ok || raw.empty()) return false;
+    resampleTo48k(raw, rate, ch, outStereo48k);
+    return !outStereo48k.empty();
+}
+
+bool AudioEngine::decodeOgg(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw,
+                            int& outRate, int& outCh, size_t maxFrames) {
     MemReader reader{data.data(), data.size(), 0};
     ov_callbacks cb{};
     cb.read_func  = ovReadMem;
@@ -475,46 +594,46 @@ bool AudioEngine::decodeOgg(const std::vector<uint8_t>& data) {
     if (ov_open_callbacks(&reader, &vf, nullptr, 0, cb) != 0) return false;
 
     vorbis_info* info = ov_info(&vf, -1);
-    int rate = info ? static_cast<int>(info->rate) : 44100;
-    int ch   = info ? info->channels : 2;
+    outRate = info ? static_cast<int>(info->rate) : 44100;
+    outCh   = info ? info->channels : 2;
 
-    std::vector<int16_t> raw;
-    raw.reserve(static_cast<size_t>(rate * ch * 60));
+    size_t maxSamples = maxFrames * static_cast<size_t>(std::max(1, outCh));
+    outRaw.clear();
     char buf[8192];
     int section = 0;
     long n = 0;
     while ((n = ov_read(&vf, buf, sizeof(buf), 0, 2, 1, &section)) > 0) {
         size_t samples = static_cast<size_t>(n) / sizeof(int16_t);
         const auto* s16 = reinterpret_cast<const int16_t*>(buf);
-        raw.insert(raw.end(), s16, s16 + samples);
-        if (raw.size() > 48000ULL * 2 * 420) break;
+        outRaw.insert(outRaw.end(), s16, s16 + samples);
+        if (outRaw.size() >= maxSamples) break;
     }
     ov_clear(&vf);
-    if (raw.empty()) return false;
-    resampleTo48k(raw, rate, ch);
-    return true;
+    return !outRaw.empty();
 }
 
-bool AudioEngine::decodeOpus(const std::vector<uint8_t>& data) {
+bool AudioEngine::decodeOpus(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw,
+                             int& outRate, int& outCh, size_t maxFrames) {
     int err = 0;
     OggOpusFile* of = op_open_memory(data.data(), data.size(), &err);
     if (!of) return false;
 
-    std::vector<int16_t> raw;
-    raw.reserve(48000 * 2 * 60);
+    outRate = 48000;
+    outCh   = 2;
+    size_t maxSamples = maxFrames * 2;
+    outRaw.clear();
     opus_int16 buf[5760 * 2];
     int n = 0;
     while ((n = op_read_stereo(of, buf, 5760 * 2)) > 0) {
-        raw.insert(raw.end(), buf, buf + n * 2);
-        if (raw.size() > 48000ULL * 2 * 420) break;
+        outRaw.insert(outRaw.end(), buf, buf + n * 2);
+        if (outRaw.size() >= maxSamples) break;
     }
     op_free(of);
-    if (raw.empty()) return false;
-    resampleTo48k(raw, 48000, 2);
-    return true;
+    return !outRaw.empty();
 }
 
-bool AudioEngine::decodeMp3(const std::vector<uint8_t>& data) {
+bool AudioEngine::decodeMp3(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw,
+                            int& outRate, int& outCh, size_t maxFrames) {
     int err = 0;
     mpg123_handle* mh = mpg123_new(nullptr, &err);
     if (!mh) return false;
@@ -528,8 +647,7 @@ bool AudioEngine::decodeMp3(const std::vector<uint8_t>& data) {
 
     long rate = 44100;
     int ch = 2, enc = 0;
-    std::vector<int16_t> raw;
-    raw.reserve(44100 * 2 * 60);
+    outRaw.clear();
     unsigned char buf[16384];
     size_t done = 0;
 
@@ -541,20 +659,21 @@ bool AudioEngine::decodeMp3(const std::vector<uint8_t>& data) {
         }
         if (done > 0) {
             const auto* s16 = reinterpret_cast<const int16_t*>(buf);
-            raw.insert(raw.end(), s16, s16 + done / sizeof(int16_t));
-            if (raw.size() > 48000ULL * 2 * 420) break;
+            outRaw.insert(outRaw.end(), s16, s16 + done / sizeof(int16_t));
+            if (outRaw.size() >= maxFrames * static_cast<size_t>(std::max(1, ch))) break;
         }
         if (res == MPG123_DONE || res == MPG123_NEED_MORE || res < 0) break;
     }
 
+    outRate = static_cast<int>(rate);
+    outCh   = ch;
     mpg123_close(mh);
     mpg123_delete(mh);
-    if (raw.empty()) return false;
-    resampleTo48k(raw, static_cast<int>(rate), ch);
-    return true;
+    return !outRaw.empty();
 }
 
-bool AudioEngine::decodeWav(const std::vector<uint8_t>& data) {
+bool AudioEngine::decodeWav(const std::vector<uint8_t>& data, std::vector<int16_t>& outRaw,
+                            int& outRate, int& outCh, size_t maxFrames) {
     if (data.size() < 44 || std::memcmp(data.data(), "RIFF", 4) != 0) return false;
     uint16_t channels = 0, bits = 0;
     uint32_t rate = 0;
@@ -563,6 +682,8 @@ bool AudioEngine::decodeWav(const std::vector<uint8_t>& data) {
     std::memcpy(&bits,     data.data() + 34, 2);
     if (bits != 16 || channels == 0 || rate == 0) return false;
 
+    outRate = static_cast<int>(rate);
+    outCh   = static_cast<int>(channels);
     size_t pos = 12;
     while (pos + 8 <= data.size()) {
         uint32_t chunkSize = 0;
@@ -570,10 +691,11 @@ bool AudioEngine::decodeWav(const std::vector<uint8_t>& data) {
         if (std::memcmp(data.data() + pos, "data", 4) == 0) {
             pos += 8;
             size_t avail = std::min(static_cast<size_t>(chunkSize), data.size() - pos);
-            std::vector<int16_t> raw(avail / 2);
-            std::memcpy(raw.data(), data.data() + pos, raw.size() * 2);
-            resampleTo48k(raw, static_cast<int>(rate), channels);
-            return !m_pcmBuffer.empty();
+            size_t maxBytes = maxFrames * static_cast<size_t>(channels) * 2;
+            avail = std::min(avail, maxBytes);
+            outRaw.resize(avail / 2);
+            std::memcpy(outRaw.data(), data.data() + pos, outRaw.size() * 2);
+            return !outRaw.empty();
         }
         pos += 8 + chunkSize;
     }

@@ -1,6 +1,8 @@
 #include "enchor_client.hpp"
+#include "sng_parser.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <curl/curl.h>
@@ -14,6 +16,13 @@ namespace {
 size_t curlWriteString(void* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* str = static_cast<std::string*>(userdata);
     str->append(static_cast<const char*>(ptr), size * nmemb);
+    return size * nmemb;
+}
+
+size_t curlWriteBytes(void* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* vec = static_cast<std::vector<uint8_t>*>(userdata);
+    const auto* p = static_cast<const uint8_t*>(ptr);
+    vec->insert(vec->end(), p, p + size * nmemb);
     return size * nmemb;
 }
 
@@ -33,6 +42,32 @@ int curlProgressCb(void* clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off
         ctx->progress->store(std::clamp(ratio, 0.0f, 1.0f));
     }
     return 0;
+}
+
+bool fetchHttpRange(const std::string& url, uint64_t startByte, uint64_t endByte, std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    CURL* curl = curl_easy_init();
+    if (!curl) return false;
+
+    char rangeStr[64];
+    std::snprintf(rangeStr, sizeof(rangeStr), "%llu-%llu",
+                  static_cast<unsigned long long>(startByte),
+                  static_cast<unsigned long long>(endByte));
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_RANGE, rangeStr);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWriteBytes);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &outBytes);
+    curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/3.0");
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 6L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
+
+    CURLcode res = curl_easy_perform(curl);
+    long code = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
+    curl_easy_cleanup(curl);
+    return (res == CURLE_OK && code >= 200 && code < 300 && !outBytes.empty());
 }
 
 void mkdirRecursive(const std::string& dir) {
@@ -117,6 +152,15 @@ bool EnchorClient::consumeDownloadComplete(std::string& outSavedPath) {
     return true;
 }
 
+bool EnchorClient::consumePreviewReady(std::vector<AudioStemData>& outStems, std::string& outSongName) {
+    if (!m_previewReady.exchange(false)) return false;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    outStems    = std::move(m_previewStems);
+    outSongName = m_previewSongName;
+    m_previewStems.clear();
+    return !outStems.empty();
+}
+
 void EnchorClient::searchAsync(const std::string& query, int page) {
     if (m_busy.load()) return;
     if (m_worker.joinable()) m_worker.join();
@@ -146,7 +190,7 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
 
             struct curl_slist* headers = nullptr;
             headers = curl_slist_append(headers, "Content-Type: application/json");
-            headers = curl_slist_append(headers, "User-Agent: SwitchSaber/2.0");
+            headers = curl_slist_append(headers, "User-Agent: SwitchSaber/3.0");
 
             curl_easy_setopt(curl, CURLOPT_URL, "https://api.enchor.us/search");
             curl_easy_setopt(curl, CURLOPT_POST, 1L);
@@ -161,9 +205,7 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
             CURLcode res = curl_easy_perform(curl);
             long httpCode = 0;
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &httpCode);
-            if (res == CURLE_OK && httpCode >= 200 && httpCode < 300) {
-                ok = true;
-            }
+            if (res == CURLE_OK && httpCode >= 200 && httpCode < 300) ok = true;
 
             curl_slist_free_all(headers);
             if (reqStr) free(reqStr);
@@ -217,6 +259,7 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
                     info.genre             = getStr("genre", "Rhythm");
                     info.md5               = getStr("md5", "");
                     info.lengthMs          = getInt("song_length", 0);
+                    info.previewStartMs    = getInt("preview_start_time", 0);
                     info.availableDiffMask = parseEnchorDifficultyMask(item);
 
                     if (!info.md5.empty()) {
@@ -240,10 +283,97 @@ void EnchorClient::searchAsync(const std::string& query, int page) {
             if (m_results.empty()) {
                 m_status = "No tracks found on enchor.us. Press Y to search again.";
             } else {
-                m_status = "Found " + std::to_string(totalFound) + " tracks - Page " +
-                           std::to_string(actualPage) + " / " + std::to_string(pages);
+                m_status = "Found " + std::to_string(totalFound) + " tracks - [X] Preview  [A] Download";
             }
         }
+        m_busy.store(false);
+    });
+}
+
+void EnchorClient::previewAsync(const EnchorSongInfo& song) {
+    if (m_busy.load() || song.md5.empty()) return;
+    if (m_worker.joinable()) m_worker.join();
+
+    m_busy.store(true);
+    m_previewLoading.store(true);
+    m_progress.store(0.0f);
+
+    std::string url = "https://files.enchor.us/" + song.md5 + ".sng";
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_status = "Streaming preview for \"" + song.name + "\"...";
+    }
+
+    m_worker = std::thread([this, url, song]() {
+        std::vector<AudioStemData> fetchedStems;
+        std::vector<uint8_t> headerBytes;
+
+        // Step 1: Fetch only the first 24 KB of the .sng archive via HTTP Range to read FileIndex!
+        if (fetchHttpRange(url, 0, 24575, headerBytes)) {
+            SngArchive arc;
+            if (arc.parseHeaderAndIndexFromMemory(headerBytes.data(), headerBytes.size())) {
+                // Option A: Dedicated preview.* file inside .sng
+                std::string prevName;
+                if (arc.findPreviewAudioFile(prevName)) {
+                    const SngFileEntry* e = arc.findEntry(prevName);
+                    if (e && e->contentsLen > 0) {
+                        uint64_t fetchLen = std::min<uint64_t>(e->contentsLen, 768ULL * 1024ULL);
+                        AudioStemData st;
+                        if (fetchHttpRange(url, e->contentsIndex, e->contentsIndex + fetchLen - 1, st.bytes)) {
+                            arc.unmaskBuffer(st.bytes.data(), st.bytes.size(), 0);
+                            size_t dot = prevName.rfind('.');
+                            st.ext = (dot != std::string::npos) ? prevName.substr(dot + 1) : "opus";
+                            fetchedStems.push_back(std::move(st));
+                        }
+                    }
+                }
+
+                // Option B: Stream first ~260 KB (~18s!) of up to 4 main stems (song, vocals, guitar, drums)
+                if (fetchedStems.empty()) {
+                    auto allStems = arc.findAllAudioStems();
+                    // Prioritize vocals + song + guitar + drums so preview sounds rich & full!
+                    std::vector<std::string> picked;
+                    static const char* kPref[] = {"song", "vocals", "guitar", "drums", "bass", "rhythm", "keys"};
+                    for (const char* pref : kPref) {
+                        for (const auto& s : allStems) {
+                            std::string low = s;
+                            for (char& c : low) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                            if (low.rfind(pref, 0) == 0 && picked.size() < 5) {
+                                picked.push_back(s);
+                                break;
+                            }
+                        }
+                    }
+                    if (picked.empty() && !allStems.empty()) picked.push_back(allStems.front());
+
+                    for (const auto& name : picked) {
+                        const SngFileEntry* e = arc.findEntry(name);
+                        if (!e || e->contentsLen == 0) continue;
+                        uint64_t fetchLen = std::min<uint64_t>(e->contentsLen, 260ULL * 1024ULL);
+                        AudioStemData st;
+                        if (fetchHttpRange(url, e->contentsIndex, e->contentsIndex + fetchLen - 1, st.bytes)) {
+                            arc.unmaskBuffer(st.bytes.data(), st.bytes.size(), 0);
+                            size_t dot = name.rfind('.');
+                            st.ext = (dot != std::string::npos) ? name.substr(dot + 1) : "opus";
+                            fetchedStems.push_back(std::move(st));
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            if (!fetchedStems.empty()) {
+                m_previewStems    = std::move(fetchedStems);
+                m_previewSongName = song.name;
+                m_status          = "Playing preview: \"" + song.name + "\" ([X] to Stop)";
+                m_previewReady.store(true);
+            } else {
+                m_status = "Preview unavailable for \"" + song.name + "\".";
+            }
+        }
+        m_previewLoading.store(false);
         m_busy.store(false);
     });
 }
@@ -280,7 +410,7 @@ void EnchorClient::downloadAsync(const EnchorSongInfo& song) {
                 curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &pctx);
                 curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
                 curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-                curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/2.0");
+                curl_easy_setopt(curl, CURLOPT_USERAGENT, "SwitchSaber/3.0");
                 curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 8L);
                 curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
 
@@ -301,7 +431,7 @@ void EnchorClient::downloadAsync(const EnchorSongInfo& song) {
                 if (r.md5 == song.md5) r.downloaded = true;
             }
             m_lastSavedPath = destPath;
-            m_status = "Downloaded \"" + song.name + "\"! Ready to play.";
+            m_status = "Downloaded \"" + song.name + "\"! Press A to Play.";
             m_downloadFinished.store(true);
         } else {
             std::remove(tmpPath.c_str());
